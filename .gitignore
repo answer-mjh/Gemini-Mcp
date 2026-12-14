@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+__pycache__/
+handoff.md
+desktop-lite-dev/
+agy-computeruse/.remote_oauth.json
+agy-computeruse/remote_config.json
+agy-computeruse/__pycache__/
+agy-computeruse/.venv/
+agy-computeruse/.state/
+agy-computeruse/gemini_test_verify.txt

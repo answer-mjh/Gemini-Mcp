@@ -1,0 +1,10 @@
+{
+  "gateway_dir": "<YOUR_SSH_GATEWAY_DIR>",
+  "origin": "https://<YOUR_GATEWAY_ORIGIN>",
+  "port": 8001,
+  "remote_port": 18001,
+  "data_roots": [],
+  "shell_default_timeout_s": 30,
+  "shell_max_timeout_s": 180,
+  "log_max_bytes": 2097152
+}
