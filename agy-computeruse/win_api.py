@@ -40,12 +40,25 @@ _get_text_len = _fn(user32, "GetWindowTextLengthW", ct.c_int, wt.HWND)
 _get_text = _fn(user32, "GetWindowTextW", ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int)
 _get_class = _fn(user32, "GetClassNameW", ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int)
 _get_rect = _fn(user32, "GetWindowRect", wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
+_get_client_rect = _fn(user32, "GetClientRect", wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
+_screen_to_client = _fn(user32, "ScreenToClient", wt.BOOL, wt.HWND, ct.POINTER(wt.POINT))
+_window_from_point = _fn(user32, "WindowFromPoint", wt.HWND, wt.POINT)
+_child_win_from_pt_ex = _fn(user32, "ChildWindowFromPointEx", wt.HWND, wt.HWND, wt.POINT, wt.UINT)
+_get_class_long = _fn(
+    user32,
+    "GetClassLongPtrW" if ct.sizeof(ct.c_void_p) == 8 else "GetClassLongW",
+    ct.c_size_t,
+    wt.HWND,
+    ct.c_int,
+)
 _get_tid_pid = _fn(user32, "GetWindowThreadProcessId", wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD))
 _get_sys_metrics = _fn(user32, "GetSystemMetrics", ct.c_int, ct.c_int)
 _get_window_dc = _fn(user32, "GetWindowDC", wt.HDC, wt.HWND)
 _release_dc = _fn(user32, "ReleaseDC", ct.c_int, wt.HWND, wt.HDC)
 _print_window = _fn(user32, "PrintWindow", wt.BOOL, wt.HWND, wt.HDC, wt.UINT)
 _set_cursor_pos = _fn(user32, "SetPhysicalCursorPos", wt.BOOL, ct.c_int, ct.c_int)
+_get_phys_cursor_pos = _fn(user32, "GetPhysicalCursorPos", wt.BOOL, ct.POINTER(wt.POINT))
+_get_cursor_pos = _fn(user32, "GetCursorPos", wt.BOOL, ct.POINTER(wt.POINT))
 _get_async_key = _fn(user32, "GetAsyncKeyState", wt.SHORT, ct.c_int)
 _open_clip = _fn(user32, "OpenClipboard", wt.BOOL, wt.HWND)
 _close_clip = _fn(user32, "CloseClipboard", wt.BOOL)
@@ -685,6 +698,19 @@ _KEY_UP = 0x0002
 _KEY_UNICODE = 0x0004
 _MOUSE_WHEEL = 0x0800
 _MOUSE_HWHEEL = 0x1000
+_CWP_SKIP_ALL = 0x0001 | 0x0002 | 0x0004  # CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+_GCL_STYLE = -26
+_CS_DBLCLKS = 0x0008
+_WM_MOUSEMOVE = 0x0200
+_WM_MOUSEWHEEL = 0x020A
+_WM_MOUSEHWHEEL = 0x020E
+_WIN_MOUSE_HOLD_S = 0.045
+_WIN_MOUSE_BUTTONS = {
+    "left": (0x0201, 0x0202, 0x0203, 0x0001),    # WM_LBUTTONDOWN/UP/DBLCLK, MK_LBUTTON
+    "right": (0x0204, 0x0205, 0x0206, 0x0002),   # WM_RBUTTONDOWN/UP/DBLCLK, MK_RBUTTON
+    "middle": (0x0207, 0x0208, 0x0209, 0x0010),  # WM_MBUTTONDOWN/UP/DBLCLK, MK_MBUTTON
+}
+_OVERLAY_CLASS_NAMES = frozenset({"GeminiComputerUseOverlay"})
 _BUTTONS = {
     "left": (0x0002, 0x0004),
     "right": (0x0008, 0x0010),
@@ -785,53 +811,233 @@ def _send(events: list[Input]) -> None:
     _mark_synthetic_input()
 
 
-def mouse_move(x: int, y: int) -> None:
+def _pack_lparam(x: int, y: int) -> int:
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def _use_system_mouse_forced() -> bool:
+    return os.environ.get("DESKTOP_LITE_SYSTEM_MOUSE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _get_cursor_xy() -> tuple[int, int] | None:
+    pt = wt.POINT()
+    if _get_phys_cursor_pos(ct.byref(pt)):
+        return int(pt.x), int(pt.y)
+    if _get_cursor_pos(ct.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
+@contextmanager
+def _preserve_physical_cursor(target_x: int | None = None, target_y: int | None = None):
+    """Restore user's physical cursor position after fallback SendInput unless user moved it."""
+    orig = _get_cursor_xy()
+    try:
+        yield
+    finally:
+        if orig is not None:
+            time.sleep(0.012)
+            cur = _get_cursor_xy()
+            if cur is None or target_x is None or target_y is None or (
+                abs(cur[0] - int(target_x)) <= 6 and abs(cur[1] - int(target_y)) <= 6
+            ):
+                _set_cursor_pos(orig[0], orig[1])
+                _mark_synthetic_input()
+
+
+def _resolve_mouse_recipient(
+    x: int,
+    y: int,
+    hwnd: int | None = None,
+    *,
+    require_client_bounds: bool = True,
+) -> tuple[int, int, int] | None:
+    """Resolve deepest child HWND and client (cx, cy) at screen (x, y) for PostMessage mouse input."""
+    if _use_system_mouse_forced():
+        return None
+    sx, sy = int(x), int(y)
+    cur = 0
+    if hwnd is not None and hwnd > 0:
+        if _is_window(hwnd) and _is_visible(hwnd) and not _is_iconic(hwnd):
+            cur = int(hwnd)
+    if not cur:
+        hit = _window_from_point(wt.POINT(sx, sy))
+        if hit and _is_window(hit):
+            cur = int(hit)
+    if not cur:
+        return None
+
+    cls_buf = ct.create_unicode_buffer(128)
+    if _get_class(cur, cls_buf, 128) > 0 and cls_buf.value in _OVERLAY_CLASS_NAMES:
+        return None
+
+    # Descend child windows at (sx, sy) like DSH MouseRecipient (ChildWindowFromPointEx).
+    for _ in range(32):
+        pt = wt.POINT(sx, sy)
+        if not _screen_to_client(cur, ct.byref(pt)):
+            return None
+        child = _child_win_from_pt_ex(cur, pt, _CWP_SKIP_ALL)
+        if not child or int(child) == cur:
+            break
+        if _get_class(child, cls_buf, 128) > 0 and cls_buf.value in _OVERLAY_CLASS_NAMES:
+            break
+        cur = int(child)
+
+    cpt = wt.POINT(sx, sy)
+    if not _screen_to_client(cur, ct.byref(cpt)):
+        return None
+    if require_client_bounds:
+        crect = wt.RECT()
+        if not _get_client_rect(cur, ct.byref(crect)):
+            return None
+        if cpt.x < 0 or cpt.y < 0 or cpt.x >= crect.right or cpt.y >= crect.bottom:
+            return None
+    return cur, int(cpt.x), int(cpt.y)
+
+
+def mouse_move(x: int, y: int, *, hwnd: int | None = None) -> None:
+    resolved = _resolve_mouse_recipient(x, y, hwnd=hwnd)
+    if resolved is not None:
+        recipient, cx, cy = resolved
+        if _post_msg(recipient, _WM_MOUSEMOVE, 0, _pack_lparam(cx, cy)):
+            return
     _set_cursor_pos(int(x), int(y))
     _mark_synthetic_input()
 
 
-def mouse_click(x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+def mouse_click(
+    x: int,
+    y: int,
+    button: str = "left",
+    clicks: int = 1,
+    *,
+    hwnd: int | None = None,
+) -> None:
     btn = button.lower()
     if btn not in _BUTTONS:
         raise ValueError(f"Unsupported button: {button!r}. Use left/right/middle.")
+    resolved = _resolve_mouse_recipient(x, y, hwnd=hwnd)
+    if resolved is not None:
+        recipient, cx, cy = resolved
+        down_msg, up_msg, dbl_msg, mk_flag = _WIN_MOUSE_BUTTONS[btn]
+        lp = _pack_lparam(cx, cy)
+        supports_dbl = bool(_get_class_long(recipient, _GCL_STYLE) & _CS_DBLCLKS)
+        ok = bool(_post_msg(recipient, _WM_MOUSEMOVE, 0, lp))
+        if ok:
+            time.sleep(0.012)
+            for i in range(max(1, clicks)):
+                msg_down = dbl_msg if (i > 0 and (i % 2 == 1) and supports_dbl) else down_msg
+                if not _post_msg(recipient, msg_down, mk_flag, lp):
+                    ok = False
+                    break
+                time.sleep(_WIN_MOUSE_HOLD_S)
+                if not _post_msg(recipient, up_msg, 0, lp):
+                    ok = False
+                    break
+                if i + 1 < clicks:
+                    time.sleep(0.05)
+        if ok:
+            return
+
     down, up = _BUTTONS[btn]
-    _set_cursor_pos(int(x), int(y))
-    time.sleep(0.015)
-    for i in range(max(1, clicks)):
-        _send([
-            Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, down, 0, 0))),
-            Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0))),
-        ])
-        if i + 1 < clicks:
-            time.sleep(0.05)
+    with _preserve_physical_cursor(int(x), int(y)):
+        _set_cursor_pos(int(x), int(y))
+        time.sleep(0.015)
+        for i in range(max(1, clicks)):
+            _send([
+                Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, down, 0, 0))),
+                Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0))),
+            ])
+            if i + 1 < clicks:
+                time.sleep(0.05)
 
 
-def mouse_drag(x1: int, y1: int, x2: int, y2: int, button: str = "left", steps: int = 12) -> None:
+def mouse_drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    button: str = "left",
+    steps: int = 12,
+    *,
+    hwnd: int | None = None,
+) -> None:
     btn = button.lower()
     if btn not in _BUTTONS:
         raise ValueError(f"Unsupported button: {button!r}.")
+    resolved = _resolve_mouse_recipient(x1, y1, hwnd=hwnd)
+    if resolved is not None:
+        recipient, cx1, cy1 = resolved
+        down_msg, up_msg, _dbl_msg, mk_flag = _WIN_MOUSE_BUTTONS[btn]
+        lp1 = _pack_lparam(cx1, cy1)
+        if _post_msg(recipient, _WM_MOUSEMOVE, 0, lp1):
+            time.sleep(0.015)
+            if _post_msg(recipient, down_msg, mk_flag, lp1):
+                try:
+                    n = max(2, steps)
+                    last_lp = lp1
+                    for i in range(1, n + 1):
+                        nx = int(round(x1 + (x2 - x1) * i / n))
+                        ny = int(round(y1 + (y2 - y1) * i / n))
+                        pt = wt.POINT(nx, ny)
+                        if _screen_to_client(recipient, ct.byref(pt)):
+                            last_lp = _pack_lparam(int(pt.x), int(pt.y))
+                        _post_msg(recipient, _WM_MOUSEMOVE, mk_flag, last_lp)
+                        time.sleep(0.012)
+                finally:
+                    end_pt = wt.POINT(int(x2), int(y2))
+                    end_lp = (
+                        _pack_lparam(int(end_pt.x), int(end_pt.y))
+                        if _screen_to_client(recipient, ct.byref(end_pt))
+                        else last_lp
+                    )
+                    _post_msg(recipient, up_msg, 0, end_lp)
+                return
+
     down, up = _BUTTONS[btn]
-    _set_cursor_pos(int(x1), int(y1))
-    time.sleep(0.02)
-    _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, down, 0, 0)))])
-    try:
-        n = max(2, steps)
-        for i in range(1, n + 1):
-            nx = int(round(x1 + (x2 - x1) * i / n))
-            ny = int(round(y1 + (y2 - y1) * i / n))
-            _set_cursor_pos(nx, ny)
-            time.sleep(0.012)
-    finally:
-        _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0)))])
+    with _preserve_physical_cursor(int(x2), int(y2)):
+        _set_cursor_pos(int(x1), int(y1))
+        time.sleep(0.02)
+        _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, down, 0, 0)))])
+        try:
+            n = max(2, steps)
+            for i in range(1, n + 1):
+                nx = int(round(x1 + (x2 - x1) * i / n))
+                ny = int(round(y1 + (y2 - y1) * i / n))
+                _set_cursor_pos(nx, ny)
+                time.sleep(0.012)
+        finally:
+            _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0)))])
 
 
-def mouse_scroll(delta: int, x: int | None = None, y: int | None = None, horizontal: bool = False) -> None:
-    if x is not None and y is not None:
-        _set_cursor_pos(int(x), int(y))
-        time.sleep(0.015)
+def mouse_scroll(
+    delta: int,
+    x: int | None = None,
+    y: int | None = None,
+    horizontal: bool = False,
+    *,
+    hwnd: int | None = None,
+) -> None:
+    target_xy = (int(x), int(y)) if (x is not None and y is not None) else _get_cursor_xy()
+    if target_xy is not None:
+        resolved = _resolve_mouse_recipient(target_xy[0], target_xy[1], hwnd=hwnd)
+        if resolved is not None:
+            recipient, _cx, _cy = resolved
+            msg = _WM_MOUSEHWHEEL if horizontal else _WM_MOUSEWHEEL
+            wp = ((int(delta) * 120) & 0xFFFF) << 16
+            lp = _pack_lparam(target_xy[0], target_xy[1])  # WM_MOUSEWHEEL uses screen coords
+            if _post_msg(recipient, msg, wp, lp):
+                return
+
     flag = _MOUSE_HWHEEL if horizontal else _MOUSE_WHEEL
     amount = int(delta) * 120
-    _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, amount & 0xFFFFFFFF, flag, 0, 0)))])
+    if x is not None and y is not None:
+        with _preserve_physical_cursor(int(x), int(y)):
+            _set_cursor_pos(int(x), int(y))
+            time.sleep(0.015)
+            _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, amount & 0xFFFFFFFF, flag, 0, 0)))])
+    else:
+        _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, amount & 0xFFFFFFFF, flag, 0, 0)))])
 
 
 def type_text(text: str) -> None:

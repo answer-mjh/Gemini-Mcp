@@ -373,7 +373,7 @@ async def click_text(
         hit = matches[index]
         cx, cy = hit["center"]
         overlay.move_cursor(cx, cy, click=True, kind="click", hwnd=target_hwnd)
-        win_api.mouse_click(cx, cy, button=button, clicks=clicks)
+        win_api.mouse_click(cx, cy, button=button, clicks=clicks, hwnd=target_hwnd)
         return {"clicked": hit, "total_matches": len(matches), "button": button, "clicks": clicks}
     return _json(await asyncio.to_thread(_run))
 
@@ -433,14 +433,14 @@ async def mouse_action(
                 raise ValueError("x and y are required for click.")
             sx, sy = win_api.resolve_point(x, y, hwnd=hwnd, coord_space=coord_space)
             overlay.move_cursor(sx, sy, click=True, kind="click", hwnd=hwnd)
-            win_api.mouse_click(sx, sy, button=button, clicks=clicks)
+            win_api.mouse_click(sx, sy, button=button, clicks=clicks, hwnd=hwnd)
             return "OK"
         if action == "move":
             if x is None or y is None:
                 raise ValueError("x and y are required for move.")
             sx, sy = win_api.resolve_point(x, y, hwnd=hwnd, coord_space=coord_space)
             overlay.move_cursor(sx, sy, click=False, kind="move", hwnd=hwnd)
-            win_api.mouse_move(sx, sy)
+            win_api.mouse_move(sx, sy, hwnd=hwnd)
             return "OK"
         if action == "drag":
             if None in (x, y, x2, y2):
@@ -448,7 +448,7 @@ async def mouse_action(
             sx1, sy1 = win_api.resolve_point(x, y, hwnd=hwnd, coord_space=coord_space)  # type: ignore[arg-type]
             sx2, sy2 = win_api.resolve_point(x2, y2, hwnd=hwnd, coord_space=coord_space)  # type: ignore[arg-type]
             overlay.move_cursor(sx1, sy1, click=True, kind="drag", hwnd=hwnd, to_pos=(sx2, sy2))
-            win_api.mouse_drag(sx1, sy1, sx2, sy2, button=button)
+            win_api.mouse_drag(sx1, sy1, sx2, sy2, button=button, hwnd=hwnd)
             return "OK"
         if action == "scroll":
             sx, sy = (
@@ -458,7 +458,7 @@ async def mouse_action(
             )
             if sx is not None and sy is not None:
                 overlay.move_cursor(sx, sy, click=False, kind="scroll", hwnd=hwnd)
-            win_api.mouse_scroll(delta, x=sx, y=sy, horizontal=horizontal)
+            win_api.mouse_scroll(delta, x=sx, y=sy, horizontal=horizontal, hwnd=hwnd)
             return "OK"
         raise ValueError(f"Unsupported mouse action: {action!r}.")
     return await asyncio.to_thread(_run)
@@ -517,6 +517,7 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
                     sx, sy,
                     button=str(step.get("button", "left")),
                     clicks=int(step.get("clicks", 1)),
+                    hwnd=step_hwnd,
                 )
             elif act == "type":
                 win_api.type_text(str(step["text"]))
@@ -524,8 +525,8 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
                 win_api.press_keys(str(step["keys"]))
             elif act == "scroll":
                 rx, ry = step.get("x"), step.get("y")
+                step_hwnd = int(step["hwnd"]) if step.get("hwnd") is not None else None
                 if rx is not None and ry is not None:
-                    step_hwnd = int(step["hwnd"]) if step.get("hwnd") is not None else None
                     cs = str(step.get("coord_space", "screen"))
                     sx, sy = win_api.resolve_point(rx, ry, hwnd=step_hwnd, coord_space=cs)
                     overlay.move_cursor(sx, sy, click=False, kind="scroll", hwnd=step_hwnd)
@@ -535,6 +536,7 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
                     int(step.get("delta", -3)),
                     x=sx, y=sy,
                     horizontal=bool(step.get("horizontal", False)),
+                    hwnd=step_hwnd,
                 )
             elif act == "focus":
                 win_api.set_window_state(int(step["hwnd"]), "focus")

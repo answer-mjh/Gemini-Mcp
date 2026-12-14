@@ -136,8 +136,7 @@ class _SIZE(ct.Structure):
     _fields_ = [("cx", wt.LONG), ("cy", wt.LONG)]
 
 
-class _POINT(ct.Structure):
-    _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
+_POINT = wt.POINT
 
 
 class _BLENDFUNCTION(ct.Structure):

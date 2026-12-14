@@ -25,6 +25,8 @@ class _TempWin32Window:
         self.title = title
         self.hwnd: int = 0
         self.clicked = threading.Event()
+        self.wheel_received = threading.Event()
+        self.mousemove_received = threading.Event()
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -61,6 +63,12 @@ class _TempWin32Window:
         def wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == 0x0111 and (wparam & 0xFFFF) == 101:  # WM_COMMAND for button id=101
                 self.clicked.set()
+                return 0
+            if msg == 0x020A:  # WM_MOUSEWHEEL
+                self.wheel_received.set()
+                return 0
+            if msg == 0x0200:  # WM_MOUSEMOVE
+                self.mousemove_received.set()
                 return 0
             if msg == 0x0002:  # WM_DESTROY
                 u.PostQuitMessage(0)
@@ -525,7 +533,66 @@ async def run_tests() -> None:
                     sg2.close()
                 print(f"[PASS] uia_action rect/center ({uia_res['center']}) + dual shared Esc StopGuard (ll_hook)")
 
-                print("ALL 13 E2E CHECKS PASSED")
+                # 14. DSH-style PostMessage mouse click/move/scroll: zero physical cursor movement
+                obs_pmv2 = _text(await session.call_tool(
+                    "observe_window", {"hwnd": hwnd, "max_nodes": 40, "delta": False}
+                ))
+                btn_cx = btn_cy = None
+                for ln in obs_pmv2.splitlines():
+                    parts = ln.split("|")
+                    if len(parts) >= 4 and parts[1] == "btn" and parts[2] == "RunAction":
+                        xy = parts[3].split(",")
+                        btn_cx, btn_cy = int(xy[0]), int(xy[1])
+                        break
+                assert btn_cx is not None and btn_cy is not None, f"Button missing in MCP observe_window:\n{obs_pmv2}"
+                win_rect_pmv2 = None
+                wins_pmv2 = _text(await session.call_tool("list_windows", {}))
+                for ln in wins_pmv2.splitlines()[1:]:
+                    if ln.startswith(f"{hwnd}|"):
+                        win_rect_pmv2 = [int(v) for v in ln.split("|")[3].split(",")]
+                        break
+                assert win_rect_pmv2 is not None, f"Window missing in MCP list_windows:\n{wins_pmv2}"
+
+                test_win.clicked.clear()
+                test_win.wheel_received.clear()
+                test_win.mousemove_received.clear()
+
+                p_before = wt.POINT()
+                p_after = wt.POINT()
+                ct.windll.user32.GetCursorPos(ct.byref(p_before))
+                click_ack = _text(await session.call_tool(
+                    "mouse_action",
+                    {"action": "click", "x": btn_cx, "y": btn_cy, "hwnd": hwnd, "wait_idle_ms": 0},
+                ))
+                assert click_ack == "OK", f"Unexpected mouse_action click ack: {click_ack!r}"
+                assert test_win.clicked.wait(timeout=2.0), (
+                    f"PostMessage mouse_click did not trigger Button WM_COMMAND "
+                    f"(hwnd={hwnd}, btn={(btn_cx, btn_cy)}, win_rect={win_rect_pmv2}, "
+                    f"fg={ct.windll.user32.GetForegroundWindow()}, cur={(p_before.x, p_before.y)})"
+                )
+
+                move_ack = _text(await session.call_tool(
+                    "mouse_action",
+                    {"action": "move", "x": 900, "y": 900, "hwnd": hwnd, "coord_space": "relative", "wait_idle_ms": 0},
+                ))
+                assert move_ack == "OK"
+                assert test_win.mousemove_received.wait(timeout=2.0), "PostMessage mouse_move did not deliver WM_MOUSEMOVE"
+
+                scroll_ack = _text(await session.call_tool(
+                    "mouse_action",
+                    {"action": "scroll", "delta": -3, "x": 900, "y": 900, "hwnd": hwnd, "coord_space": "relative", "wait_idle_ms": 0},
+                ))
+                assert scroll_ack == "OK"
+                assert test_win.wheel_received.wait(timeout=2.0), "PostMessage mouse_scroll did not deliver WM_MOUSEWHEEL"
+
+                ct.windll.user32.GetCursorPos(ct.byref(p_after))
+                if not (win_rect_pmv2[0] <= p_before.x <= win_rect_pmv2[2] and win_rect_pmv2[1] <= p_before.y <= win_rect_pmv2[3]):
+                    assert not (win_rect_pmv2[0] <= p_after.x <= win_rect_pmv2[2] and win_rect_pmv2[1] <= p_after.y <= win_rect_pmv2[3]), (
+                        f"PostMessage mouse actions warped physical cursor into test window: {(p_before.x, p_before.y)} -> {(p_after.x, p_after.y)}"
+                    )
+                print(f"[PASS] window-message mouse click/move/scroll (physical cursor untouched: {(p_before.x, p_before.y)} -> {(p_after.x, p_after.y)})")
+
+                print("ALL 14 E2E CHECKS PASSED")
     finally:
         test_win.close()
 
