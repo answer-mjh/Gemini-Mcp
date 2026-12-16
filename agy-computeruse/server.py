@@ -361,9 +361,7 @@ async def click_text(
     def _run() -> dict[str, Any]:
         _wait_input_gap(wait_idle_ms)
         target_hwnd = _resolve_target_hwnd(hwnd, title_contains, process, full_screen)
-        if target_hwnd is not None:
-            win_api.set_window_state(target_hwnd, "focus")
-        else:
+        if target_hwnd is None:
             overlay.clear_native_pointer_for_capture()
         matches = uia_ocr.find_text_matches(query, target_hwnd)
         if not matches:
@@ -373,7 +371,7 @@ async def click_text(
         hit = matches[index]
         cx, cy = hit["center"]
         overlay.move_cursor(cx, cy, click=True, kind="click", hwnd=target_hwnd)
-        win_api.mouse_click(cx, cy, button=button, clicks=clicks, hwnd=target_hwnd)
+        win_api.mouse_click(cx, cy, button=button, clicks=clicks, hwnd=target_hwnd, stop_guard=stop_guard)
         return {"clicked": hit, "total_matches": len(matches), "button": button, "clicks": clicks}
     return _json(await asyncio.to_thread(_run))
 
@@ -433,7 +431,7 @@ async def mouse_action(
                 raise ValueError("x and y are required for click.")
             sx, sy = win_api.resolve_point(x, y, hwnd=hwnd, coord_space=coord_space)
             overlay.move_cursor(sx, sy, click=True, kind="click", hwnd=hwnd)
-            win_api.mouse_click(sx, sy, button=button, clicks=clicks, hwnd=hwnd)
+            win_api.mouse_click(sx, sy, button=button, clicks=clicks, hwnd=hwnd, stop_guard=stop_guard)
             return "OK"
         if action == "move":
             if x is None or y is None:
@@ -448,7 +446,7 @@ async def mouse_action(
             sx1, sy1 = win_api.resolve_point(x, y, hwnd=hwnd, coord_space=coord_space)  # type: ignore[arg-type]
             sx2, sy2 = win_api.resolve_point(x2, y2, hwnd=hwnd, coord_space=coord_space)  # type: ignore[arg-type]
             overlay.move_cursor(sx1, sy1, click=True, kind="drag", hwnd=hwnd, to_pos=(sx2, sy2))
-            win_api.mouse_drag(sx1, sy1, sx2, sy2, button=button, hwnd=hwnd)
+            win_api.mouse_drag(sx1, sy1, sx2, sy2, button=button, hwnd=hwnd, stop_guard=stop_guard)
             return "OK"
         if action == "scroll":
             sx, sy = (
@@ -518,6 +516,7 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
                     button=str(step.get("button", "left")),
                     clicks=int(step.get("clicks", 1)),
                     hwnd=step_hwnd,
+                    stop_guard=stop_guard,
                 )
             elif act == "type":
                 win_api.type_text(str(step["text"]))

@@ -16,6 +16,10 @@ user32 = ct.WinDLL("user32", use_last_error=True)
 gdi32 = ct.WinDLL("gdi32", use_last_error=True)
 kernel32 = ct.WinDLL("kernel32", use_last_error=True)
 psapi = ct.WinDLL("psapi", use_last_error=True)
+try:
+    dwmapi: Any = ct.WinDLL("dwmapi", use_last_error=True)
+except Exception:
+    dwmapi = None
 
 
 def _fn(dll: Any, name: str, restype: Any, *argtypes: Any) -> Any:
@@ -23,6 +27,13 @@ def _fn(dll: Any, name: str, restype: Any, *argtypes: Any) -> Any:
     fn.restype = restype
     fn.argtypes = list(argtypes)
     return fn
+
+
+_dwm_get_attr = (
+    _fn(dwmapi, "DwmGetWindowAttribute", ct.c_long, wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD)
+    if dwmapi is not None
+    else None
+)
 
 
 # --- Win32 bindings ---
@@ -332,6 +343,25 @@ def window_info(hwnd: int) -> dict[str, Any] | None:
     }
 
 
+_DWMWA_CLOAKED = 14
+_EXCLUDED_WINDOW_CLASSES = frozenset({"geminicomputeruseoverlay", "windows.ui.core.corewindow"})
+
+
+def _is_excluded_window_class(cls_name: str) -> bool:
+    return cls_name.casefold() in _EXCLUDED_WINDOW_CLASSES
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    if _dwm_get_attr is None:
+        return False
+    cloaked = wt.DWORD(0)
+    try:
+        hr = _dwm_get_attr(hwnd, _DWMWA_CLOAKED, ct.byref(cloaked), ct.sizeof(cloaked))
+        return hr == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
 def list_windows(include_untitled: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     fg = foreground_hwnd()
@@ -349,7 +379,7 @@ def list_windows(include_untitled: bool = False) -> list[dict[str, Any]]:
             return True
         _get_class(hwnd, cls_buf, 128)
         cls_name = cls_buf.value
-        if cls_name == "GeminiComputerUseOverlay":
+        if _is_excluded_window_class(cls_name) or _is_window_cloaked(hwnd):
             return True
         if length > 0:
             title_buf = ct.create_unicode_buffer(length + 1)
@@ -829,7 +859,12 @@ def _get_cursor_xy() -> tuple[int, int] | None:
 
 
 @contextmanager
-def _preserve_physical_cursor(target_x: int | None = None, target_y: int | None = None):
+def _preserve_physical_cursor(
+    target_x: int | None = None,
+    target_y: int | None = None,
+    *,
+    last_pos: list[int] | None = None,
+):
     """Restore user's physical cursor position after fallback SendInput unless user moved it."""
     orig = _get_cursor_xy()
     try:
@@ -838,8 +873,10 @@ def _preserve_physical_cursor(target_x: int | None = None, target_y: int | None 
         if orig is not None:
             time.sleep(0.012)
             cur = _get_cursor_xy()
-            if cur is None or target_x is None or target_y is None or (
-                abs(cur[0] - int(target_x)) <= 6 and abs(cur[1] - int(target_y)) <= 6
+            tx = last_pos[0] if last_pos is not None else target_x
+            ty = last_pos[1] if last_pos is not None else target_y
+            if cur is None or tx is None or ty is None or (
+                abs(cur[0] - int(tx)) <= 6 and abs(cur[1] - int(ty)) <= 6
             ):
                 _set_cursor_pos(orig[0], orig[1])
                 _mark_synthetic_input()
@@ -912,6 +949,7 @@ def mouse_click(
     clicks: int = 1,
     *,
     hwnd: int | None = None,
+    stop_guard: StopGuard | None = None,
 ) -> None:
     btn = button.lower()
     if btn not in _BUTTONS:
@@ -926,12 +964,18 @@ def mouse_click(
         if ok:
             time.sleep(0.012)
             for i in range(max(1, clicks)):
+                if stop_guard is not None:
+                    stop_guard.check()
                 msg_down = dbl_msg if (i > 0 and (i % 2 == 1) and supports_dbl) else down_msg
                 if not _post_msg(recipient, msg_down, mk_flag, lp):
                     ok = False
                     break
-                time.sleep(_WIN_MOUSE_HOLD_S)
-                if not _post_msg(recipient, up_msg, 0, lp):
+                up_posted = False
+                try:
+                    time.sleep(_WIN_MOUSE_HOLD_S)
+                finally:
+                    up_posted = bool(_post_msg(recipient, up_msg, 0, lp))
+                if not up_posted:
                     ok = False
                     break
                 if i + 1 < clicks:
@@ -944,6 +988,8 @@ def mouse_click(
         _set_cursor_pos(int(x), int(y))
         time.sleep(0.015)
         for i in range(max(1, clicks)):
+            if stop_guard is not None:
+                stop_guard.check()
             _send([
                 Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, down, 0, 0))),
                 Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0))),
@@ -961,6 +1007,7 @@ def mouse_drag(
     steps: int = 12,
     *,
     hwnd: int | None = None,
+    stop_guard: StopGuard | None = None,
 ) -> None:
     btn = button.lower()
     if btn not in _BUTTONS:
@@ -972,11 +1019,15 @@ def mouse_drag(
         lp1 = _pack_lparam(cx1, cy1)
         if _post_msg(recipient, _WM_MOUSEMOVE, 0, lp1):
             time.sleep(0.015)
+            if stop_guard is not None:
+                stop_guard.check()
             if _post_msg(recipient, down_msg, mk_flag, lp1):
+                last_lp = lp1
                 try:
                     n = max(2, steps)
-                    last_lp = lp1
                     for i in range(1, n + 1):
+                        if stop_guard is not None:
+                            stop_guard.check()
                         nx = int(round(x1 + (x2 - x1) * i / n))
                         ny = int(round(y1 + (y2 - y1) * i / n))
                         pt = wt.POINT(nx, ny)
@@ -985,29 +1036,38 @@ def mouse_drag(
                         _post_msg(recipient, _WM_MOUSEMOVE, mk_flag, last_lp)
                         time.sleep(0.012)
                 finally:
-                    end_pt = wt.POINT(int(x2), int(y2))
-                    end_lp = (
-                        _pack_lparam(int(end_pt.x), int(end_pt.y))
-                        if _screen_to_client(recipient, ct.byref(end_pt))
-                        else last_lp
-                    )
-                    _post_msg(recipient, up_msg, 0, end_lp)
+                    # Release at the last actually reached coordinate (matches DSH Input.cs unwind).
+                    _post_msg(recipient, up_msg, 0, last_lp)
                 return
 
     down, up = _BUTTONS[btn]
-    with _preserve_physical_cursor(int(x2), int(y2)):
+    last_pos = [int(x1), int(y1)]
+    with _preserve_physical_cursor(last_pos=last_pos):
         _set_cursor_pos(int(x1), int(y1))
         time.sleep(0.02)
+        if stop_guard is not None:
+            stop_guard.check()
         _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, down, 0, 0)))])
+        aborted = False
         try:
             n = max(2, steps)
             for i in range(1, n + 1):
+                if stop_guard is not None:
+                    stop_guard.check()
                 nx = int(round(x1 + (x2 - x1) * i / n))
                 ny = int(round(y1 + (y2 - y1) * i / n))
                 _set_cursor_pos(nx, ny)
+                last_pos[0], last_pos[1] = nx, ny
                 time.sleep(0.012)
+        except BaseException:
+            aborted = True
+            raise
         finally:
-            _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0)))])
+            try:
+                _send([Input(_INPUT_MOUSE, InputUnion(mouse=MouseInput(0, 0, 0, up, 0, 0)))])
+            except Exception:
+                if not aborted:
+                    raise
 
 
 def mouse_scroll(
@@ -1082,7 +1142,21 @@ def press_keys(combo: str) -> None:
                 InputUnion(key=KeyInput(vk, 0, ext | _KEY_UP, 0, _SYNTHETIC_EXTRA_INFO)),
             ),
         )
-    _send(down_events + up_events)
+    events = down_events + up_events
+    arr = (Input * len(events))(*events)
+    sent = _send_input(len(arr), arr, ct.sizeof(Input))
+    if sent == len(events):
+        _mark_synthetic_input()
+        return
+    # Best-effort LIFO release for any keys whose down event was delivered before partial failure.
+    if sent > 0:
+        k = len(down_events)
+        missing_ups = up_events[k - sent:] if sent <= k else up_events[sent - k:]
+        if missing_ups:
+            rem_arr = (Input * len(missing_ups))(*missing_ups)
+            _send_input(len(rem_arr), rem_arr, ct.sizeof(Input))
+        _mark_synthetic_input()
+    raise RuntimeError(f"SendInput delivered {sent}/{len(events)} events (target window may be elevated/UAC).")
 
 
 # --- Clipboard ---

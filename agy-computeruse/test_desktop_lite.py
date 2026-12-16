@@ -592,7 +592,81 @@ async def run_tests() -> None:
                     )
                 print(f"[PASS] window-message mouse click/move/scroll (physical cursor untouched: {(p_before.x, p_before.y)} -> {(p_after.x, p_after.y)})")
 
-                print("ALL 14 E2E CHECKS PASSED")
+                # 15. DSH rc.3 parity: CoreWindow/cloaked filter + interrupted drag/click/chord release guards
+                assert win_mod._is_excluded_window_class("Windows.UI.Core.CoreWindow")
+                assert win_mod._is_excluded_window_class("windows.ui.core.corewindow")
+                assert win_mod._is_excluded_window_class("GeminiComputerUseOverlay")
+                live_wins = win_mod.list_windows()
+                assert all(
+                    w["class_name"].casefold() != "windows.ui.core.corewindow"
+                    and not win_mod._is_window_cloaked(w["hwnd"])
+                    for w in live_wins
+                ), f"Excluded CoreWindow or cloaked window leaked into list_windows: {live_wins}"
+
+                # Interrupted PostMessage drag must unwind WM_LBUTTONUP at last reached point, not unreached x2/y2.
+                posted_log: list[tuple[int, int, int, int]] = []
+                sg_drag = win_mod.StopGuard()
+                orig_resolve = win_mod._resolve_mouse_recipient
+                orig_post = win_mod._post_msg
+                orig_s2c = win_mod._screen_to_client
+                try:
+                    win_mod._resolve_mouse_recipient = lambda x, y, hwnd=None, **kw: (9999, int(x), int(y))
+
+                    def _fake_s2c(_h: int, pt_ptr: Any) -> int:
+                        return 1
+
+                    def _fake_post(h: int, msg: int, wp: int, lp: int) -> int:
+                        posted_log.append((int(h), int(msg), int(wp), int(lp)))
+                        # Trigger emergency stop after 2nd drag step WM_MOUSEMOVE with MK_LBUTTON
+                        if msg == win_mod._WM_MOUSEMOVE and wp == 0x0001 and sum(
+                            1 for _, m, w, _ in posted_log if m == win_mod._WM_MOUSEMOVE and w == 0x0001
+                        ) == 2:
+                            sg_drag.stop()
+                        return 1
+
+                    win_mod._screen_to_client = _fake_s2c
+                    win_mod._post_msg = _fake_post
+                    drag_stopped = False
+                    try:
+                        win_mod.mouse_drag(10, 10, 110, 10, steps=10, hwnd=9999, stop_guard=sg_drag)
+                    except RuntimeError as exc:
+                        drag_stopped = "Emergency stop" in str(exc)
+                    assert drag_stopped, f"Expected StopGuard to abort drag, posted={posted_log}"
+                    up_entries = [e for e in posted_log if e[1] == 0x0202]
+                    assert len(up_entries) == 1, f"Expected single WM_LBUTTONUP on abort: {posted_log}"
+                    up_x = up_entries[0][3] & 0xFFFF
+                    assert up_x == 30, f"Expected WM_LBUTTONUP at last reached x=30 (not 110), got x={up_x}"
+                finally:
+                    win_mod._resolve_mouse_recipient = orig_resolve
+                    win_mod._post_msg = orig_post
+                    win_mod._screen_to_client = orig_s2c
+
+                # Partial SendInput in press_keys must send reverse LIFO ups for delivered downs.
+                sent_batches: list[list[tuple[int, int]]] = []
+                orig_send_input = win_mod._send_input
+                try:
+                    def _fake_send_input(count: int, arr: Any, _size: int) -> int:
+                        batch = [(int(arr[i].data.key.key), int(arr[i].data.key.flags)) for i in range(count)]
+                        sent_batches.append(batch)
+                        return 2 if len(sent_batches) == 1 else count
+
+                    win_mod._send_input = _fake_send_input
+                    chord_failed = False
+                    try:
+                        win_mod.press_keys("ctrl+shift+a")
+                    except RuntimeError as exc:
+                        chord_failed = "delivered 2/6" in str(exc)
+                    assert chord_failed, f"Expected partial SendInput RuntimeError, batches={sent_batches}"
+                    assert len(sent_batches) == 2, f"Expected recovery release batch, got {sent_batches}"
+                    # Ctrl (0x11) and Shift (0x10) were pressed -> release Shift then Ctrl
+                    assert [vk for vk, _ in sent_batches[1]] == [0x10, 0x11], f"Wrong LIFO release order: {sent_batches[1]}"
+                    assert all(flags & win_mod._KEY_UP for _, flags in sent_batches[1]), f"Expected KEYEVENTF_KEYUP: {sent_batches[1]}"
+                finally:
+                    win_mod._send_input = orig_send_input
+
+                print(f"[PASS] CoreWindow/cloaked filter ({len(live_wins)} visible) + interrupted drag/chord LIFO release")
+
+                print("ALL 15 E2E CHECKS PASSED")
     finally:
         test_win.close()
 
