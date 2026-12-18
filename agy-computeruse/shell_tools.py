@@ -325,7 +325,7 @@ def register_shell_tools(
         timeout_s: int = eff_default,
         max_kb: int = DEFAULT_MAX_KB,
     ) -> str:
-        """Run a controlled local PowerShell or CMD command with timeout, UTF-8 output, and head+tail truncation."""
+        """Run PowerShell or CMD command with UTF-8 output and timeout."""
         _check_stop(stop_guard)
         clamped = clamp_timeout(
             timeout_s if timeout_s is not None else eff_default,

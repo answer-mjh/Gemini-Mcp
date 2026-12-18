@@ -57,7 +57,7 @@ async def _overlay_middleware(ctx: Any, call_next: Any) -> Any:
 
 
 def _slim_schema(node: Any) -> Any:
-    """Recursively strip redundant JSON Schema 'title' fields and fold simple nullable anyOf."""
+    """Recursively strip redundant JSON Schema 'title' and 'default: null', and fold nullable anyOf."""
     if isinstance(node, list):
         return [_slim_schema(item) for item in node]
     if not isinstance(node, dict):
@@ -78,6 +78,8 @@ def _slim_schema(node: Any) -> Any:
     for k, v in working.items():
         if k == "title":
             continue
+        if k == "default" and v is None:
+            continue
         if k == "properties" and isinstance(v, dict):
             out[k] = {prop_name: _slim_schema(prop_schema) for prop_name, prop_schema in v.items()}
         elif k in ("$defs", "definitions") and isinstance(v, dict):
@@ -88,16 +90,20 @@ def _slim_schema(node: Any) -> Any:
 
 
 async def _slim_tools_middleware(ctx: Any, call_next: Any) -> Any:
-    """Shrink tools/list inputSchema for all MCP clients without altering tool behavior."""
+    """Shrink tools/list payloads (drop outputSchema/title/default:null) without altering tool behavior."""
     result = await call_next(ctx)
     if getattr(ctx, "method", None) != "tools/list":
         return result
     if isinstance(result, dict) and isinstance(result.get("tools"), list):
         slim_tools: list[Any] = []
         for tool in result["tools"]:
-            if isinstance(tool, dict) and isinstance(tool.get("inputSchema"), dict):
-                tool = {**tool, "inputSchema": _slim_schema(tool["inputSchema"])}
-            slim_tools.append(tool)
+            if isinstance(tool, dict):
+                slim_tool = {k: v for k, v in tool.items() if k != "outputSchema"}
+                if isinstance(slim_tool.get("inputSchema"), dict):
+                    slim_tool["inputSchema"] = _slim_schema(slim_tool["inputSchema"])
+                slim_tools.append(slim_tool)
+            else:
+                slim_tools.append(tool)
         return {**result, "tools": slim_tools}
     return result
 
@@ -108,9 +114,10 @@ server = MCPServer(
     version="1.0.0",
     middleware=[_overlay_middleware, _slim_tools_middleware],
     instructions=(
-        "Local Windows desktop MCP. Prefer observe_window + uia_action for background control; "
-        "for visible text labels prefer click_text over manual coordinate math; "
-        "when clicking from a screenshot, pass coord_space='screenshot' with raw image pixels. "
+        "Local Windows desktop MCP. Minimize turns: skip list_windows when title_contains/process is known; "
+        "pass after='observe' or 'screenshot' on batch_actions/uia_action/click_text to get updated UI in the same turn; "
+        "batch multi-step GUI work with batch_actions and file work with search_files/read_files_batch. "
+        "Prefer observe_window + uia_action (fallback: click_text, or screenshot + coord_space='screenshot'). "
         "Press Esc anytime for emergency stop."
     ),
 )
@@ -159,9 +166,68 @@ def _format_img_meta(cap: dict[str, Any]) -> str:
     )
 
 
+def warmup_engines() -> None:
+    """Pre-warm UIA COM apartment, WinRT OCR engine, and Pillow WebP encoder."""
+    try:
+        uia_ocr.run_uia(uia_ocr._get_uia)
+    except Exception:
+        pass
+    try:
+        uia_ocr._get_ocr_engine()
+    except Exception:
+        pass
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (2, 2)).save(buf, format="WEBP", quality=70, method=0)
+    except Exception:
+        pass
+
+
+async def _append_after_state(
+    ack: str,
+    after: Literal["observe", "screenshot"] | None,
+    target_hwnd: int | None,
+    settle_ms: int = 80,
+) -> str | list[TextContent | ImageContent]:
+    if not after:
+        return ack
+    delay = max(0, min(2000, int(settle_ms)))
+    if delay > 0:
+        await asyncio.sleep(delay / 1000.0)
+    if after == "observe":
+        def _obs() -> str:
+            obs_hwnd = target_hwnd
+            if obs_hwnd is None:
+                obs_hwnd = win_api.foreground_hwnd() or None
+            if obs_hwnd is None:
+                raise ValueError("No target or foreground window available for after='observe'.")
+            obs = uia_ocr.inspect_window_uia(obs_hwnd)
+            return uia_ocr.format_uia_dsl(obs, delta=True)
+
+        dsl = await uia_ocr.run_uia_async(_obs)
+        return f"{ack}\n{dsl}"
+    if after == "screenshot":
+        def _cap() -> dict[str, Any]:
+            cap_hwnd = target_hwnd
+            if cap_hwnd is not None:
+                info = win_api.window_info(cap_hwnd)
+                if not info or info["minimized"]:
+                    cap_hwnd = None
+            if cap_hwnd is None:
+                overlay.clear_native_pointer_for_capture()
+            return win_api.capture_image(cap_hwnd, max_edge=1024, fmt="webp")
+
+        cap = await asyncio.to_thread(_cap)
+        return _text_and_image(f"{ack}\n{_format_img_meta(cap)}", cap["bytes"], cap["mime"])
+    raise ValueError(f"Unsupported after={after!r} (expected 'observe' or 'screenshot').")
+
+
 @server.tool()
 async def get_status() -> str:
-    """Get screen size, foreground window, OCR availability, and emergency stop state."""
+    """Screen size, foreground window, OCR status, and stop state."""
     def _run() -> dict[str, Any]:
         w, h = win_api.screen_size()
         fg = win_api.window_info(win_api.foreground_hwnd())
@@ -178,21 +244,21 @@ async def get_status() -> str:
 
 @server.tool()
 async def emergency_stop() -> str:
-    """Halt all desktop actions until resume_control is called."""
+    """Halt all actions until resume_control."""
     stop_guard.stop()
     return _json({"stopped": True})
 
 
 @server.tool()
 async def resume_control() -> str:
-    """Clear emergency stop so desktop actions can resume."""
+    """Clear emergency stop."""
     stop_guard.resume()
     return _json({"stopped": False})
 
 
 @server.tool()
 async def list_windows(include_untitled: bool = False) -> str:
-    """List visible top-level windows (hwnd, title, process, rect, foreground)."""
+    """List visible top-level windows (hwnd|process|title|rect|flags)."""
     windows = await asyncio.to_thread(win_api.list_windows, include_untitled)
     rows = [f"WINS count={len(windows)}"]
     for w in windows:
@@ -243,7 +309,7 @@ async def observe_window(
     include_screenshot: bool = False,
     max_edge: int = 1024,
 ) -> str | list[TextContent | ImageContent]:
-    """Inspect window as compact UIA DSL (eN|type|name|cx,cy) with delta diff; optional WebP screenshot."""
+    """Inspect window UIA tree (eN|type|name|cx,cy) with delta diff; optional WebP screenshot."""
     def _run_uia() -> tuple[int, str]:
         target = win_api.resolve_window(hwnd, title_contains, process)
         target_hwnd = target["hwnd"]
@@ -268,7 +334,7 @@ async def screenshot(
     fmt: Literal["webp", "jpeg", "png"] = "webp",
     region: list[int] | None = None,
 ) -> list[TextContent | ImageContent]:
-    """Capture a window (background PrintWindow) or primary screen (default WebP); optional region=[x1,y1,x2,y2]."""
+    """Capture window (PrintWindow) or screen (WebP default); optional region=[x1,y1,x2,y2]."""
     def _run() -> dict[str, Any]:
         target_hwnd = _resolve_target_hwnd(hwnd, title_contains, process, full_screen)
         if target_hwnd is None:
@@ -306,16 +372,17 @@ async def uia_action(
     action: Literal["invoke", "set_value", "toggle", "expand", "collapse", "scroll", "focus"],
     value: str | None = None,
     direction: Literal["up", "down", "left", "right"] | None = None,
-) -> str:
-    """Operate a UIA control by ref in the background without moving the mouse."""
+    after: Literal["observe", "screenshot"] | None = None,
+    settle_ms: int = 80,
+) -> str | list[TextContent | ImageContent]:
+    """Operate background UIA control by ref; pass after='observe'|'screenshot' to return updated state."""
     _check_stop()
     res = await uia_ocr.run_uia_async(
         uia_ocr.uia_action, hwnd, ref, action, value=value, direction=direction
     )
     _show_uia_cursor(res, action, hwnd=hwnd)
-    if "toggle_state" in res:
-        return f"OK toggle={res['toggle_state']}"
-    return "OK"
+    ack = f"OK toggle={res['toggle_state']}" if "toggle_state" in res else "OK"
+    return await _append_after_state(ack, after, hwnd, settle_ms=settle_ms)
 
 
 @server.tool()
@@ -326,7 +393,7 @@ async def read_ocr(
     full_screen: bool = False,
     include_words: bool = False,
 ) -> str:
-    """Run WinRT OCR on a window or screen; returns compact line|x1,y1,x2,y2 (or JSON if include_words)."""
+    """WinRT OCR on window/screen; returns line|x1,y1,x2,y2 (or JSON if include_words)."""
     def _run() -> str:
         target_hwnd = _resolve_target_hwnd(hwnd, title_contains, process, full_screen)
         if target_hwnd is None:
@@ -355,10 +422,12 @@ async def click_text(
     button: Literal["left", "right", "middle"] = "left",
     clicks: int = 1,
     wait_idle_ms: int | None = None,
-) -> str:
-    """Find visible text via WinRT OCR and click its center."""
+    after: Literal["observe", "screenshot"] | None = None,
+    settle_ms: int = 80,
+) -> str | list[TextContent | ImageContent]:
+    """Find visible text via OCR and click it; optional after='observe'|'screenshot'."""
     _check_stop()
-    def _run() -> dict[str, Any]:
+    def _run() -> tuple[int | None, dict[str, Any]]:
         _wait_input_gap(wait_idle_ms)
         target_hwnd = _resolve_target_hwnd(hwnd, title_contains, process, full_screen)
         if target_hwnd is None:
@@ -372,8 +441,9 @@ async def click_text(
         cx, cy = hit["center"]
         overlay.move_cursor(cx, cy, click=True, kind="click", hwnd=target_hwnd)
         win_api.mouse_click(cx, cy, button=button, clicks=clicks, hwnd=target_hwnd, stop_guard=stop_guard)
-        return {"clicked": hit, "total_matches": len(matches), "button": button, "clicks": clicks}
-    return _json(await asyncio.to_thread(_run))
+        return target_hwnd, {"clicked": hit, "total_matches": len(matches), "button": button, "clicks": clicks}
+    resolved_hwnd, payload = await asyncio.to_thread(_run)
+    return await _append_after_state(_json(payload), after, resolved_hwnd, settle_ms=settle_ms)
 
 
 @server.tool()
@@ -422,7 +492,7 @@ async def mouse_action(
     coord_space: Literal["screen", "screenshot", "relative"] = "screen",
     wait_idle_ms: int | None = None,
 ) -> str:
-    """Perform physical mouse click, move, drag, or scroll (pass coord_space='screenshot' for screenshot pixel coords)."""
+    """Mouse click/move/drag/scroll (use coord_space='screenshot' for screenshot pixel coords)."""
     _check_stop()
     def _run() -> str:
         _wait_input_gap(wait_idle_ms)
@@ -469,7 +539,7 @@ async def keyboard_action(
     keys: str | None = None,
     wait_idle_ms: int | None = None,
 ) -> str:
-    """Type Unicode text or press key combo (e.g. 'ctrl+c', 'alt+tab', 'enter')."""
+    """Type Unicode text or press key chord (e.g. 'ctrl+c', 'enter')."""
     _check_stop()
     def _run() -> str:
         _wait_input_gap(wait_idle_ms)
@@ -488,19 +558,28 @@ async def keyboard_action(
 
 
 @server.tool()
-async def batch_actions(steps: list[dict[str, Any]]) -> str:
-    """Run multiple steps in one call. Actions: uia{hwnd,ref,op,value?,direction?}, click{x,y,button?,clicks?,hwnd?,coord_space?}, type{text}, keys{keys}, scroll{delta,x?,y?,horizontal?,hwnd?,coord_space?}, focus{hwnd}, wait{ms}."""
+async def batch_actions(
+    steps: list[dict[str, Any]],
+    after: Literal["observe", "screenshot"] | None = None,
+    settle_ms: int = 80,
+) -> str | list[TextContent | ImageContent]:
+    """Run steps in 1 turn: uia{hwnd,ref,op,value?,direction?}, click{x,y,button?,clicks?,hwnd?,coord_space?}, click_text{query,hwnd?,title_contains?,process?,index?}, type{text}, keys{keys}, scroll{delta,x?,y?,horizontal?,hwnd?,coord_space?}, focus{hwnd?,title_contains?,process?}, wait{ms}; optional after='observe'|'screenshot'."""
     _check_stop()
-    def _run() -> str:
-        if any(str(s.get("action", "")).lower() in {"click", "type", "keys", "scroll", "focus"} for s in steps):
+    def _run() -> tuple[str, int | None]:
+        if any(
+            str(s.get("action", "")).lower() in {"click", "click_text", "type", "keys", "scroll", "focus"}
+            for s in steps
+        ):
             _wait_input_gap(None)
         completed = 0
+        last_hwnd: int | None = None
         for idx, step in enumerate(steps):
             _check_stop()
             act = str(step.get("action", "")).lower()
             if act == "uia":
                 op = str(step.get("op", "invoke"))
                 step_hwnd = int(step["hwnd"])
+                last_hwnd = step_hwnd
                 res = uia_ocr.uia_action(
                     step_hwnd, str(step["ref"]), op,
                     value=step.get("value"), direction=step.get("direction"),
@@ -508,11 +587,39 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
                 _show_uia_cursor(res, op, hwnd=step_hwnd)
             elif act == "click":
                 step_hwnd = int(step["hwnd"]) if step.get("hwnd") is not None else None
+                if step_hwnd is not None:
+                    last_hwnd = step_hwnd
                 cs = str(step.get("coord_space", "screen"))
                 sx, sy = win_api.resolve_point(step["x"], step["y"], hwnd=step_hwnd, coord_space=cs)
                 overlay.move_cursor(sx, sy, click=True, kind="click", hwnd=step_hwnd)
                 win_api.mouse_click(
                     sx, sy,
+                    button=str(step.get("button", "left")),
+                    clicks=int(step.get("clicks", 1)),
+                    hwnd=step_hwnd,
+                    stop_guard=stop_guard,
+                )
+            elif act == "click_text":
+                step_hwnd = _resolve_target_hwnd(
+                    int(step["hwnd"]) if step.get("hwnd") is not None else None,
+                    step.get("title_contains"),
+                    step.get("process"),
+                    bool(step.get("full_screen", False)),
+                )
+                if step_hwnd is not None:
+                    last_hwnd = step_hwnd
+                else:
+                    overlay.clear_native_pointer_for_capture()
+                matches = uia_ocr.find_text_matches(str(step["query"]), step_hwnd)
+                if not matches:
+                    raise ValueError(f"Step {idx}: text {step['query']!r} not found via OCR.")
+                m_idx = int(step.get("index", 0))
+                if m_idx < 0 or m_idx >= len(matches):
+                    raise ValueError(f"Step {idx}: match index {m_idx} out of range ({len(matches)}).")
+                cx, cy = matches[m_idx]["center"]
+                overlay.move_cursor(cx, cy, click=True, kind="click", hwnd=step_hwnd)
+                win_api.mouse_click(
+                    cx, cy,
                     button=str(step.get("button", "left")),
                     clicks=int(step.get("clicks", 1)),
                     hwnd=step_hwnd,
@@ -525,6 +632,8 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
             elif act == "scroll":
                 rx, ry = step.get("x"), step.get("y")
                 step_hwnd = int(step["hwnd"]) if step.get("hwnd") is not None else None
+                if step_hwnd is not None:
+                    last_hwnd = step_hwnd
                 if rx is not None and ry is not None:
                     cs = str(step.get("coord_space", "screen"))
                     sx, sy = win_api.resolve_point(rx, ry, hwnd=step_hwnd, coord_space=cs)
@@ -538,15 +647,23 @@ async def batch_actions(steps: list[dict[str, Any]]) -> str:
                     hwnd=step_hwnd,
                 )
             elif act == "focus":
-                win_api.set_window_state(int(step["hwnd"]), "focus")
+                if step.get("hwnd") is not None:
+                    step_hwnd = int(step["hwnd"])
+                else:
+                    step_hwnd = win_api.resolve_window(
+                        None, step.get("title_contains"), step.get("process")
+                    )["hwnd"]
+                last_hwnd = step_hwnd
+                win_api.set_window_state(step_hwnd, "focus")
             elif act == "wait":
                 ms = max(0, min(15000, int(step.get("ms", 200))))
                 time.sleep(ms / 1000.0)
             else:
                 raise ValueError(f"Step {idx}: unsupported action {act!r}.")
             completed += 1
-        return f"OK {completed}/{len(steps)}"
-    return await asyncio.to_thread(_run)
+        return f"OK {completed}/{len(steps)}", last_hwnd
+    ack, last_hwnd = await asyncio.to_thread(_run)
+    return await _append_after_state(ack, after, last_hwnd, settle_ms=settle_ms)
 
 
 @server.tool()
@@ -554,7 +671,7 @@ async def clipboard(
     action: Literal["read", "write"],
     text: str | None = None,
 ) -> str:
-    """Read or write Unicode text on the Windows clipboard."""
+    """Read or write Windows clipboard text."""
     _check_stop()
     def _run() -> str:
         if action == "read":
@@ -570,7 +687,7 @@ async def clipboard(
 
 @server.tool()
 async def launch_app(target: str, args: list[str] | None = None) -> str:
-    """Launch a local app, file, or URL via Windows shell."""
+    """Launch app, file, or URL."""
     _check_stop()
     res = await asyncio.to_thread(win_api.launch_app, target, args)
     if res.get("pid") is not None:

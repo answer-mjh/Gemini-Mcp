@@ -1,9 +1,7 @@
 """Ultra-lightweight remote HTTPS MCP (Desktop + Local FS + Shell) with OAuth 2.1 & SSH tunnel.
 
-Exposes 24 tools over Streamable HTTP (/mcp):
-- 16 agy-computeruse tools (from server.py)
-- 7 local filesystem tools (from fs_tools.py)
-- 1 controlled shell execution tool (shell_run from shell_tools.py)
+Exposes a single Streamable HTTP endpoint:
+- /mcp (26 tools): 16 agy-computeruse desktop + 9 local filesystem + 1 shell_run
 
 Protected by standard MCP OAuth 2.1 (RFC 9728/8414/7591 + PKCE S256 + CIMD +
 6-digit pairing PIN + 30-day persistent refresh tokens) and designed for silent
@@ -73,9 +71,11 @@ MCP_SCOPE = "mcp:tools"
 REMOTE_SERVER_NAME = "gemini-mcp"
 REMOTE_SERVER_INSTRUCTIONS = (
     "Windows desktop, local FS, and shell MCP (gemini-mcp). "
-    "Use read/write/edit_file, list_directory, mkdir, move/delete_path for files, "
-    "shell_run for commands, and observe_window + uia_action (fallback: click_text / "
-    "screenshot + mouse/keyboard_action) for desktop. Press Esc anytime for emergency stop."
+    "Minimize turns: skip list_windows when title_contains/process is known; "
+    "pass after='observe' or 'screenshot' on batch_actions/uia_action/click_text to get post-action UI in the same turn; "
+    "prefer search_files + read_files_batch for files, batch_actions for multi-step GUI, and shell_run for commands. "
+    "For desktop prefer observe_window + uia_action (fallback: click_text, or screenshot with coord_space='screenshot' "
+    "+ mouse/keyboard_action). Press Esc anytime for emergency stop."
 )
 ACCESS_TTL = 24 * 3600
 REFRESH_TTL = 30 * 24 * 3600
@@ -178,7 +178,7 @@ def setup_logging(log_path: Path = LOG_PATH, max_bytes: int = MAX_LOG_BYTES_CAP)
                 sdk_log.removeHandler(h)
         file_handler._wdl_remote_file = True  # type: ignore[attr-defined]
         sdk_log.addHandler(file_handler)
-        sdk_log.setLevel(logging.INFO)
+        sdk_log.setLevel(logging.WARNING)
         sdk_log.propagate = False
     return logger
 
@@ -337,15 +337,16 @@ class LiteOAuth:
     def pin(self) -> str:
         return str(self._state["pin"])
 
-    def www_authenticate(self) -> str:
+    def www_authenticate(self, resource_path: str = "/mcp") -> str:
+        suffix = "" if resource_path == "/mcp" else resource_path
         return (
-            f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource", '
+            f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource{suffix}", '
             f'scope="{MCP_SCOPE}"'
         )
 
-    def prm(self) -> dict[str, Any]:
+    def prm(self, resource_path: str = "/mcp") -> dict[str, Any]:
         return {
-            "resource": self.resource,
+            "resource": f"{self.origin}{resource_path}",
             "authorization_servers": [self.origin],
             "scopes_supported": [MCP_SCOPE],
             "bearer_methods_supported": ["header"],
@@ -472,7 +473,7 @@ class LiteOAuth:
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-protected-resource/mcp",
         }:
-            resp = JSONResponse(self.prm()) if method in {"GET", "HEAD"} else Response(status_code=405)
+            resp = JSONResponse(self.prm("/mcp")) if method in {"GET", "HEAD"} else Response(status_code=405)
         elif path == "/.well-known/oauth-authorization-server":
             resp = JSONResponse(self.asm()) if method in {"GET", "HEAD"} else Response(status_code=405)
         elif path == "/register":
@@ -777,19 +778,20 @@ def build_app(
         )
 
     icon_assets = _load_icon_assets()
+    icons: list[Any] = []
+    if Icon is not None:
+        if "/icon.png" in icon_assets:
+            icons.append(Icon(src=f"{origin}/icon.png", mime_type="image/png", sizes=["128x128"]))
+        if "/icon.svg" in icon_assets:
+            icons.append(Icon(src=f"{origin}/icon.svg", mime_type="image/svg+xml", sizes=["any"]))
+
     lowlevel = getattr(desktop_server.server, "_lowlevel_server", None)
     if lowlevel is not None:
         lowlevel.name = REMOTE_SERVER_NAME
         lowlevel.title = REMOTE_SERVER_NAME
         lowlevel.instructions = REMOTE_SERVER_INSTRUCTIONS
-        if Icon is not None:
-            icons = []
-            if "/icon.png" in icon_assets:
-                icons.append(Icon(src=f"{origin}/icon.png", mime_type="image/png", sizes=["128x128"]))
-            if "/icon.svg" in icon_assets:
-                icons.append(Icon(src=f"{origin}/icon.svg", mime_type="image/svg+xml", sizes=["any"]))
-            if icons:
-                lowlevel.icons = icons
+        if icons:
+            lowlevel.icons = icons
 
     if not _EXTRA_TOOLS_REGISTERED:
         fs_tools.register_fs_tools(
@@ -820,6 +822,7 @@ def build_app(
     origins = [origin, f"http://{bind_host}:{bind_port}", f"http://localhost:{bind_port}"]
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
     mcp_http = desktop_server.server.streamable_http_app(
+        json_response=True,
         stateless_http=True,
         transport_security=security,
         max_request_body_size=512 * 1024,
@@ -832,6 +835,130 @@ def build_app(
             yield
 
     lifecycle = Starlette(lifespan=lifespan)
+
+    async def _serve_mcp(
+        target_app: Any,
+        canonical_path: str,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+    ) -> None:
+        path = scope["path"]
+        headers = Headers(scope=scope)
+        method = scope["method"].upper()
+        host_hdr = headers.get("host", "-")
+        origin_hdr = headers.get("origin", "-")
+        ua_hdr = headers.get("user-agent", "-")[:60]
+        pv_hdr = headers.get("mcp-protocol-version", "-")[:32]
+        sid_in_raw = headers.get("mcp-session-id", "")
+        sid_in = sid_in_raw[:8] if sid_in_raw else "-"
+        auth_hdr = headers.get("authorization", "")
+        ok, reason = oauth.check_bearer(auth_hdr)
+        if not ok:
+            logger.info(
+                "MCP %s %s -> 401 (auth=fail:%s sid_in=%s pv=%s host=%s origin=%s ua=%s)",
+                method,
+                path,
+                reason,
+                sid_in,
+                pv_hdr,
+                host_hdr,
+                origin_hdr,
+                ua_hdr,
+            )
+            await Response(
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": oauth.www_authenticate(canonical_path),
+                    "Cache-Control": "no-store",
+                },
+            )(scope, receive, send)
+            return
+        if path != canonical_path:
+            scope = {**scope, "path": canonical_path}
+        t_start = time.perf_counter()
+        body_buf = bytearray() if method == "POST" else None
+        rpc_method = "-"
+
+        async def _observing_receive() -> dict[str, Any]:
+            nonlocal body_buf, rpc_method
+            msg = await receive()
+            if body_buf is not None and msg.get("type") == "http.request":
+                chunk = msg.get("body", b"")
+                if len(body_buf) + len(chunk) <= 4096:
+                    body_buf.extend(chunk)
+                    if not msg.get("more_body", False):
+                        try:
+                            obj = json.loads(body_buf.decode("utf-8"))
+                            if isinstance(obj, dict) and isinstance(obj.get("method"), str):
+                                m_name = obj["method"][:48]
+                                params = obj.get("params")
+                                if (
+                                    m_name == "tools/call"
+                                    and isinstance(params, dict)
+                                    and isinstance(params.get("name"), str)
+                                ):
+                                    rpc_method = f"tools/call:{params['name'][:40]}"
+                                else:
+                                    rpc_method = m_name
+                        except Exception:
+                            pass
+                        body_buf = None
+                else:
+                    body_buf = None
+            return msg
+
+        status_holder: dict[str, Any] = {
+            "code": 0,
+            "sid_out": "-",
+            "resp_bytes": 0,
+            "err_buf": bytearray(),
+        }
+
+        async def _logging_send(message: dict[str, Any]) -> None:
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status_holder["code"] = int(message.get("status", 0))
+                for k, v in message.get("headers", ()):
+                    if k.lower() == b"mcp-session-id":
+                        status_holder["sid_out"] = v.decode("latin-1", errors="replace")[:8]
+            elif mtype == "http.response.body":
+                chunk_out = message.get("body", b"")
+                status_holder["resp_bytes"] += len(chunk_out)
+                if status_holder["code"] >= 400:
+                    buf = status_holder["err_buf"]
+                    if len(buf) < 240:
+                        buf.extend(chunk_out[: 240 - len(buf)])
+            await send(message)
+
+        await target_app(scope, _observing_receive, _logging_send)
+        dur_ms = (time.perf_counter() - t_start) * 1000.0
+        err_tail = ""
+        if status_holder["err_buf"]:
+            err_txt = (
+                status_holder["err_buf"]
+                .decode("utf-8", errors="replace")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .strip()
+            )
+            err_tail = f" err={err_txt}"
+        logger.info(
+            "MCP %s %s -> %s (auth=ok rpc=%s dur=%.1fms bytes=%s sid_in=%s sid_out=%s pv=%s host=%s origin=%s ua=%s%s)",
+            method,
+            path,
+            status_holder["code"],
+            rpc_method,
+            dur_ms,
+            status_holder["resp_bytes"],
+            sid_in,
+            status_holder["sid_out"],
+            pv_hdr,
+            host_hdr,
+            origin_hdr,
+            ua_hdr,
+            err_tail,
+        )
 
     async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -865,100 +992,7 @@ def build_app(
             )(scope, receive, send)
             return
         if path in {"/mcp", "/mcp/"}:
-            headers = Headers(scope=scope)
-            method = scope["method"].upper()
-            host_hdr = headers.get("host", "-")
-            origin_hdr = headers.get("origin", "-")
-            ua_hdr = headers.get("user-agent", "-")[:60]
-            pv_hdr = headers.get("mcp-protocol-version", "-")[:32]
-            sid_in_raw = headers.get("mcp-session-id", "")
-            sid_in = sid_in_raw[:8] if sid_in_raw else "-"
-            auth_hdr = headers.get("authorization", "")
-            ok, reason = oauth.check_bearer(auth_hdr)
-            if not ok:
-                logger.info(
-                    "MCP %s %s -> 401 (auth=fail:%s sid_in=%s pv=%s host=%s origin=%s ua=%s)",
-                    method,
-                    path,
-                    reason,
-                    sid_in,
-                    pv_hdr,
-                    host_hdr,
-                    origin_hdr,
-                    ua_hdr,
-                )
-                await Response(
-                    status_code=401,
-                    headers={
-                        "WWW-Authenticate": oauth.www_authenticate(),
-                        "Cache-Control": "no-store",
-                    },
-                )(scope, receive, send)
-                return
-            if path != "/mcp":
-                scope = {**scope, "path": "/mcp"}
-            body_buf = bytearray() if method == "POST" else None
-            rpc_method = "-"
-
-            async def _observing_receive() -> dict[str, Any]:
-                nonlocal body_buf, rpc_method
-                msg = await receive()
-                if body_buf is not None and msg.get("type") == "http.request":
-                    chunk = msg.get("body", b"")
-                    if len(body_buf) + len(chunk) <= 4096:
-                        body_buf.extend(chunk)
-                        if not msg.get("more_body", False):
-                            try:
-                                obj = json.loads(body_buf.decode("utf-8"))
-                                if isinstance(obj, dict) and isinstance(obj.get("method"), str):
-                                    rpc_method = obj["method"][:48]
-                            except Exception:
-                                pass
-                            body_buf = None
-                    else:
-                        body_buf = None
-                return msg
-
-            status_holder: dict[str, Any] = {"code": 0, "sid_out": "-", "err_buf": bytearray()}
-
-            async def _logging_send(message: dict[str, Any]) -> None:
-                mtype = message.get("type")
-                if mtype == "http.response.start":
-                    status_holder["code"] = int(message.get("status", 0))
-                    for k, v in message.get("headers", ()):
-                        if k.lower() == b"mcp-session-id":
-                            status_holder["sid_out"] = v.decode("latin-1", errors="replace")[:8]
-                elif mtype == "http.response.body" and status_holder["code"] >= 400:
-                    buf = status_holder["err_buf"]
-                    if len(buf) < 240:
-                        buf.extend(message.get("body", b"")[: 240 - len(buf)])
-                await send(message)
-
-            await mcp_http(scope, _observing_receive, _logging_send)
-            err_tail = ""
-            if status_holder["err_buf"]:
-                err_txt = (
-                    status_holder["err_buf"]
-                    .decode("utf-8", errors="replace")
-                    .replace("\r", " ")
-                    .replace("\n", " ")
-                    .strip()
-                )
-                err_tail = f" err={err_txt}"
-            logger.info(
-                "MCP %s %s -> %s (auth=ok rpc=%s sid_in=%s sid_out=%s pv=%s host=%s origin=%s ua=%s%s)",
-                method,
-                path,
-                status_holder["code"],
-                rpc_method,
-                sid_in,
-                status_holder["sid_out"],
-                pv_hdr,
-                host_hdr,
-                origin_hdr,
-                ua_hdr,
-                err_tail,
-            )
+            await _serve_mcp(mcp_http, "/mcp", scope, receive, send)
             return
         logger.info("HTTP 404 %s %s", scope["method"].upper(), path)
         await Response(status_code=404)(scope, receive, send)
@@ -971,6 +1005,86 @@ def load_gateway(gw_dir: Path) -> dict[str, Any]:
     cfg["identity"] = gw_dir / "id_ed25519"
     cfg["known_hosts"] = gw_dir / "known_hosts"
     return cfg
+
+
+_CHILD_JOB_HANDLE: Any = None
+
+
+def _bind_child_to_kill_job(pid: int) -> None:
+    """Bind child process (ssh.exe) to a Win32 Job Object with KILL_ON_JOB_CLOSE so orphans never linger."""
+    global _CHILD_JOB_HANDLE
+    if os.name != "nt" or pid <= 0:
+        return
+    try:
+        from ctypes import wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if _CHILD_JOB_HANDLE is None:
+            class _BASIC_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD),
+                ]
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _EXT_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC_LIMIT),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wt.DWORD,
+            ]
+            k32.SetInformationJobObject.restype = wt.BOOL
+            h_job = k32.CreateJobObjectW(None, None)
+            if not h_job:
+                return
+            info = _EXT_LIMIT()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(h_job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+            _CHILD_JOB_HANDLE = h_job
+
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.AssignProcessToJobObject.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = wt.BOOL
+        h_proc = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))
+        if h_proc:
+            try:
+                k32.AssignProcessToJobObject(_CHILD_JOB_HANDLE, h_proc)
+            finally:
+                k32.CloseHandle(h_proc)
+    except Exception:
+        pass
 
 
 def start_ssh_tunnel(
@@ -990,6 +1104,8 @@ def start_ssh_tunnel(
         str(gw["identity"]),
         "-N",
         "-T",
+        "-o",
+        "Compression=yes",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -1043,6 +1159,7 @@ def start_ssh_tunnel(
                 logger.error("Failed to launch ssh.exe: %s; retrying in 5s", exc)
                 stop_ev.wait(5.0)
                 continue
+            _bind_child_to_kill_job(proc.pid)
             msg = f"[tunnel] SSH reverse tunnel started -> {gw['origin']}/mcp (pid={proc.pid})"
             logger.info(msg)
             _console_print(msg)
@@ -1131,9 +1248,15 @@ def main(argv: list[str] | None = None) -> None:
         origin = (origin_override or gw["origin"]).rstrip("/")
 
         if desktop_server is not None and os.name == "nt":
+            os.environ.setdefault("DESKTOP_LITE_INPUT_GAP_MS", "120")
             desktop_server.win_api.enable_dpi_awareness()
             desktop_server.stop_guard.start()
             stop_guard_started = True
+            threading.Thread(
+                target=desktop_server.warmup_engines,
+                name="engine-warmup",
+                daemon=True,
+            ).start()
 
         app, oauth = build_app(
             origin=origin,
@@ -1147,7 +1270,7 @@ def main(argv: list[str] | None = None) -> None:
         )
 
         logger.info(
-            "Starting remote HTTPS MCP on 127.0.0.1:%s (origin=%s/mcp, tools=24, roots=%s)",
+            "Starting remote HTTPS MCP on 127.0.0.1:%s (origin=%s/mcp [26 tools], roots=%s)",
             port,
             origin,
             len(allowed_roots) if allowed_roots else "unrestricted",

@@ -1,4 +1,4 @@
-"""End-to-end test for remote_https.py (OAuth 2.1 + PKCE + DCR + 24-tool Streamable HTTP MCP)."""
+"""End-to-end test for remote_https.py (OAuth 2.1 + PKCE + DCR + Streamable HTTP /mcp)."""
 
 from __future__ import annotations
 
@@ -60,7 +60,13 @@ def _parse_mcp_json(body: bytes) -> dict[str, Any]:
     return json.loads(json_line)
 
 
-def _mcp_init(base: str, host: str, access_token: str) -> dict[str, str]:
+def _mcp_init(
+    base: str,
+    host: str,
+    access_token: str,
+    endpoint: str = "/mcp",
+    expected_name: str = "gemini-mcp",
+) -> dict[str, str]:
     mcp_headers = {
         "Host": host,
         "Authorization": f"Bearer {access_token}",
@@ -79,40 +85,42 @@ def _mcp_init(base: str, host: str, access_token: str) -> dict[str, str]:
             },
         }
     ).encode("utf-8")
-    st, hdrs, body = _http(f"{base}/mcp", method="POST", data=init_req, headers=mcp_headers)
-    assert st == 200, f"mcp init failed: {st} {body}"
+    st, hdrs, body = _http(f"{base}{endpoint}", method="POST", data=init_req, headers=mcp_headers)
+    assert st == 200, f"mcp init {endpoint} failed: {st} {body}"
     init_info = _parse_mcp_json(body)["result"]["serverInfo"]
-    assert init_info.get("name") == "gemini-mcp", f"unexpected serverInfo.name: {init_info}"
-    assert init_info.get("title") == "gemini-mcp", f"unexpected serverInfo.title: {init_info}"
+    assert init_info.get("name") == expected_name, f"unexpected serverInfo.name: {init_info}"
+    assert init_info.get("title") == expected_name, f"unexpected serverInfo.title: {init_info}"
     icon_srcs = [item.get("src") for item in init_info.get("icons") or [] if isinstance(item, dict)]
     assert f"https://{host}/icon.png" in icon_srcs, f"missing icon.png in serverInfo.icons: {init_info}"
-    for icon_path, expect_mime in (
-        ("/icon.png", "image/png"),
-        ("/favicon.ico", "image/x-icon"),
-        ("/icon.svg", "image/svg+xml"),
-    ):
-        ist, ihdrs, ibody = _http(f"{base}{icon_path}")
-        ct = ihdrs.get("content-type") or ihdrs.get("Content-Type") or ""
-        assert ist == 200 and expect_mime in ct and len(ibody) > 100, (
-            f"icon route {icon_path} failed: {ist} {ct} len={len(ibody)}"
-        )
+    if endpoint == "/mcp":
+        for icon_path, expect_mime in (
+            ("/icon.png", "image/png"),
+            ("/favicon.ico", "image/x-icon"),
+            ("/icon.svg", "image/svg+xml"),
+        ):
+            ist, ihdrs, ibody = _http(f"{base}{icon_path}")
+            ct = ihdrs.get("content-type") or ihdrs.get("Content-Type") or ""
+            assert ist == 200 and expect_mime in ct and len(ibody) > 100, (
+                f"icon route {icon_path} failed: {ist} {ct} len={len(ibody)}"
+            )
     sid = hdrs.get("mcp-session-id") or hdrs.get("Mcp-Session-Id")
     if sid:
         mcp_headers["mcp-session-id"] = sid
 
     notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
-    st, _, _ = _http(f"{base}/mcp", method="POST", data=notif, headers=mcp_headers)
-    assert st in (200, 202), f"initialized notif failed: {st}"
+    st, _, _ = _http(f"{base}{endpoint}", method="POST", data=notif, headers=mcp_headers)
+    assert st in (200, 202), f"initialized notif {endpoint} failed: {st}"
     return mcp_headers
 
 
-def _call_tool(
+def _call_tool_raw(
     base: str,
     mcp_headers: dict[str, str],
     req_id: int,
     name: str,
     arguments: dict[str, Any],
-) -> tuple[bool, str]:
+    endpoint: str = "/mcp",
+) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     payload = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -121,18 +129,27 @@ def _call_tool(
             "params": {"name": name, "arguments": arguments},
         }
     ).encode("utf-8")
-    st, _, body = _http(f"{base}/mcp", method="POST", data=payload, headers=mcp_headers)
-    assert st == 200, f"tools/call {name} HTTP {st}: {body}"
+    st, _, body = _http(f"{base}{endpoint}", method="POST", data=payload, headers=mcp_headers)
+    assert st == 200, f"tools/call {name} on {endpoint} HTTP {st}: {body}"
     msg = _parse_mcp_json(body)
     if "error" in msg:
-        return True, json.dumps(msg["error"], ensure_ascii=False)
+        return True, [{"type": "text", "text": json.dumps(msg["error"], ensure_ascii=False)}], msg
     result = msg.get("result", {})
     is_error = bool(result.get("isError") or result.get("is_error"))
-    texts = [
-        item.get("text", "")
-        for item in result.get("content", [])
-        if isinstance(item, dict) and item.get("type") == "text"
-    ]
+    content = [item for item in result.get("content", []) if isinstance(item, dict)]
+    return is_error, content, result
+
+
+def _call_tool(
+    base: str,
+    mcp_headers: dict[str, str],
+    req_id: int,
+    name: str,
+    arguments: dict[str, Any],
+    endpoint: str = "/mcp",
+) -> tuple[bool, str]:
+    is_error, content, _ = _call_tool_raw(base, mcp_headers, req_id, name, arguments, endpoint=endpoint)
+    texts = [item.get("text", "") for item in content if item.get("type") == "text"]
     return is_error, "\n".join(texts)
 
 
@@ -328,15 +345,19 @@ def main() -> None:
             persisted_refresh_token = ref_tok["refresh_token"]
             print("[PASS] /token exchange & refresh rotation")
 
-            # 6. Authenticated Streamable HTTP MCP initialize + tools/list (24 tools)
+            # 6. Authenticated Streamable HTTP MCP initialize + tools/list (26 tools) + slim schema checks
             mcp_headers = _mcp_init(base, host, access_token)
             list_req = json.dumps(
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
             ).encode("utf-8")
-            st, _, body = _http(f"{base}/mcp", method="POST", data=list_req, headers=mcp_headers)
+            st, list_hdrs, body = _http(f"{base}/mcp", method="POST", data=list_req, headers=mcp_headers)
             assert st == 200
-            tools = [t["name"] for t in _parse_mcp_json(body)["result"]["tools"]]
-            assert len(tools) == 24, f"expected 24 tools, got {len(tools)}: {tools}"
+            list_ct = (list_hdrs.get("content-type") or list_hdrs.get("Content-Type") or "").lower()
+            assert "application/json" in list_ct, f"expected direct application/json response, got {list_ct!r}"
+            raw_tools = _parse_mcp_json(body)["result"]["tools"]
+            full_tools_chars = len(json.dumps(raw_tools, ensure_ascii=False, separators=(",", ":")))
+            tools = [t["name"] for t in raw_tools]
+            assert len(tools) == 26, f"expected 26 tools, got {len(tools)}: {tools}"
             for expected in (
                 "observe_window",
                 "get_status",
@@ -349,11 +370,36 @@ def main() -> None:
                 "mkdir",
                 "move_path",
                 "delete_path",
+                "search_files",
+                "read_files_batch",
                 "shell_run",
             ):
                 assert expected in tools, f"missing expected tool: {expected}"
+
+            def _assert_slim(node: Any, ctx_path: str) -> None:
+                if isinstance(node, dict):
+                    assert "title" not in node, f"title leaked at {ctx_path}: {node}"
+                    assert not ("default" in node and node["default"] is None), (
+                        f"default:null leaked at {ctx_path}: {node}"
+                    )
+                    for k, v in node.items():
+                        _assert_slim(v, f"{ctx_path}.{k}")
+                elif isinstance(node, list):
+                    for i, v in enumerate(node):
+                        _assert_slim(v, f"{ctx_path}[{i}]")
+
+            by_name = {t["name"]: t for t in raw_tools}
+            for tname, tdef in by_name.items():
+                assert "outputSchema" not in tdef, f"outputSchema leaked on {tname}: {tdef}"
+                _assert_slim(tdef["inputSchema"], tname)
+            assert set(by_name["shell_run"]["inputSchema"]["properties"]["engine"]["enum"]) == {
+                "powershell",
+                "cmd",
+            }
+            rfb_paths = by_name["read_files_batch"]["inputSchema"]["properties"]["paths"]
+            assert rfb_paths["type"] == "array" and rfb_paths["items"]["type"] == "string"
             print(
-                f"[PASS] Streamable HTTP MCP tools/list ({len(tools)} tools: 16 desktop + 7 local-fs + 1 shell_run)"
+                f"[PASS] Streamable HTTP MCP tools/list ({len(tools)} tools, {full_tools_chars} chars, slim schema verified)"
             )
 
             # 7. fs_tools full CRUD + safety guards (mkdir, write, read, move, delete, allowed_roots)
@@ -461,6 +507,75 @@ def main() -> None:
             assert not err and not (allowed_dir / "alpha").exists(), f"recursive delete failed: {txt}"
             print("[PASS] Remote MCP fs_tools (mkdir/write/read/move/delete + safety guards)")
 
+            # 7b. Compound fs tools: search_files (glob + content + regex + skip dirs) & read_files_batch (slices + budget + partial error)
+            search_root = allowed_dir / "search_lab"
+            (search_root / "sub").mkdir(parents=True)
+            (search_root / ".git").mkdir(parents=True)
+            (search_root / ".git" / "ignored.py").write_text("NEEDLE_TOKEN inside git", encoding="utf-8")
+            sf1 = search_root / "a.py"
+            sf2 = search_root / "sub" / "b.txt"
+            sf1.write_text("line1\nNEEDLE_TOKEN alpha\nline3\nline4\n", encoding="utf-8")
+            sf2.write_text("hello\nneedle_token beta\nworld\n", encoding="utf-8")
+
+            err, txt = _call_tool(
+                base,
+                mcp_headers,
+                190,
+                "search_files",
+                {"path": str(search_root), "glob": "*.py"},
+            )
+            assert not err and "mode=files matches=1" in txt and "a.py " in txt and "ignored.py" not in txt, (
+                f"search_files glob mode failed: {txt!r}"
+            )
+
+            err, txt = _call_tool(
+                base,
+                mcp_headers,
+                191,
+                "search_files",
+                {"path": str(search_root), "query": "NEEDLE_TOKEN"},
+            )
+            assert (
+                not err
+                and "mode=content matches=2" in txt
+                and "a.py:2: NEEDLE_TOKEN alpha" in txt
+                and "sub/b.txt:2: needle_token beta" in txt
+                and "ignored.py" not in txt
+            ), f"search_files content mode failed: {txt!r}"
+
+            err, txt = _call_tool(
+                base,
+                mcp_headers,
+                192,
+                "search_files",
+                {"path": str(search_root), "query": r"alpha|gamma", "regex": True, "case_sensitive": True},
+            )
+            assert not err and "matches=1" in txt and "a.py:2:" in txt, (
+                f"search_files regex mode failed: {txt!r}"
+            )
+
+            err, txt = _call_tool(
+                base,
+                mcp_headers,
+                193,
+                "read_files_batch",
+                {
+                    "paths": [
+                        f"{sf1}:2-3",
+                        str(sf2),
+                        str(outside_dir / "nope.txt"),
+                    ]
+                },
+            )
+            assert (
+                not err
+                and "2: NEEDLE_TOKEN alpha" in txt
+                and "3: line3" in txt
+                and "needle_token beta" in txt
+                and "outside allowed roots" in txt
+            ), f"read_files_batch failed: {txt!r}"
+            print("[PASS] Remote MCP search_files & read_files_batch")
+
             # 8. shell_run normal, timeout, head+tail truncation, dangerous command block, emergency_stop & resume_control
             err, txt = _call_tool(
                 base,
@@ -564,10 +679,38 @@ def main() -> None:
             assert not err and txt.startswith("OK rc=0 ") and "resumed-ok" in txt, f"unexpected resumed output: {txt!r}"
             print("[PASS] Remote MCP shell_run (normal/truncation/timeout/blocklist/emergency_stop/resume)")
 
-            # 9. Desktop get_status
+            # 9. Desktop get_status + remote screenshot ImageContent verification
             err, txt = _call_tool(base, mcp_headers, 30, "get_status", {})
             assert not err and "agy-computeruse" in txt
-            print("[PASS] Remote MCP desktop get_status")
+            err, shot_content, _ = _call_tool_raw(
+                base, mcp_headers, 301, "screenshot", {"full_screen": True, "max_edge": 320}
+            )
+            assert not err, f"remote screenshot failed: {shot_content}"
+            shot_texts = [c.get("text", "") for c in shot_content if c.get("type") == "text"]
+            shot_imgs = [c for c in shot_content if c.get("type") == "image"]
+            assert shot_texts and shot_texts[0].startswith("IMG "), f"bad remote screenshot meta: {shot_content}"
+            assert len(shot_imgs) == 1 and shot_imgs[0].get("mimeType") == "image/webp" and len(shot_imgs[0].get("data", "")) > 50, (
+                f"expected WebP ImageContent from remote screenshot: {shot_content}"
+            )
+            err, ba_content, _ = _call_tool_raw(
+                base,
+                mcp_headers,
+                302,
+                "batch_actions",
+                {"steps": [{"action": "wait", "ms": 10}], "after": "screenshot", "settle_ms": 0},
+            )
+            assert not err, f"remote batch_actions after=screenshot failed: {ba_content}"
+            assert any(c.get("type") == "image" and c.get("mimeType") == "image/webp" for c in ba_content), (
+                f"expected closed-loop WebP image from remote batch_actions: {ba_content}"
+            )
+            print("[PASS] Remote MCP desktop get_status + screenshot + closed-loop batch_actions ImageContent")
+
+            # 9b. Confirm /mcp-fs is removed (404) and /health exposes only /mcp
+            st, _, _ = _http(f"{base}/mcp-fs", headers={"Host": host})
+            assert st == 404, f"expected 404 on removed /mcp-fs, got {st}"
+            st, _, body = _http(f"{base}/health")
+            health_obj = json.loads(body)
+            assert st == 200 and health_obj.get("mcp") == f"{origin}/mcp" and "mcp_fs" not in health_obj
 
             # 10. OAuth Refresh Token persistence across server process restarts
             _stop_server(proc, port=port)
@@ -594,7 +737,7 @@ def main() -> None:
             assert not err and "agy-computeruse" in txt
             print("[PASS] OAuth refresh_token persistence across server restart")
 
-            print("ALL 10 REMOTE HTTPS E2E CHECKS PASSED")
+            print("ALL 11 REMOTE HTTPS E2E CHECKS PASSED")
         finally:
             _stop_server(proc)
             if state_bak is not None:

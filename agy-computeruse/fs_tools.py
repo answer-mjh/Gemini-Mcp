@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -22,6 +23,20 @@ except ImportError:  # pragma: no cover - allows pure-Python unit tests without 
 MAX_READ_BYTES = 10 * 1024 * 1024
 DEFAULT_READ_TRUNC_BYTES = 64 * 1024
 DEFAULT_READ_HEAD_LINES = 300
+MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+MAX_SEARCH_FILES_SCANNED = 5000
+MAX_SEARCH_RESULTS = 200
+MAX_SEARCH_OUTPUT_BYTES = 32 * 1024
+MAX_SEARCH_LINE_CHARS = 240
+MAX_BATCH_PATHS = 20
+DEFAULT_BATCH_MAX_LINES = 200
+DEFAULT_BATCH_MAX_KB = 48
+MAX_BATCH_KB = 128
+
+_SKIP_SEARCH_DIRS = frozenset(
+    {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache"}
+)
+_SLICE_SPEC_RE = re.compile(r"^(.*?):(\d+)(?:-(\d+))?$")
 
 _WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:(?:[\\/]|$)")
 
@@ -361,12 +376,238 @@ def _delete_sync(
     return f"OK deleted file -> {p}"
 
 
+def _match_glob(rel_posix: str, filename: str, pattern: str, case_sensitive: bool) -> bool:
+    if not pattern or pattern == "*":
+        return True
+    if case_sensitive and os.name != "nt":
+        return fnmatch.fnmatchcase(rel_posix, pattern) or fnmatch.fnmatchcase(filename, pattern)
+    pat_cf = pattern.casefold()
+    return fnmatch.fnmatchcase(rel_posix.casefold(), pat_cf) or fnmatch.fnmatchcase(
+        filename.casefold(), pat_cf
+    )
+
+
+def _search_files_sync(
+    path: str,
+    query: str | None,
+    glob: str,
+    regex: bool,
+    case_sensitive: bool,
+    max_results: int,
+    roots: list[Path] | None,
+) -> str:
+    root = _resolve_path(path or ".", roots)
+    if not root.is_dir():
+        raise ToolError(f"Not a directory: {root}")
+    limit = max(1, min(MAX_SEARCH_RESULTS, int(max_results)))
+    norm_roots = _normalize_roots(roots)
+
+    compiled: re.Pattern[str] | None = None
+    if query:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            compiled = re.compile(query if regex else re.escape(query), flags)
+        except re.error as exc:
+            raise ToolError(f"Invalid regex: {exc}") from exc
+
+    rows: list[str] = []
+    out_bytes = 0
+    files_scanned = 0
+    truncated = False
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            (d for d in dirnames if d not in _SKIP_SEARCH_DIRS),
+            key=str.casefold,
+        )
+        filenames.sort(key=str.casefold)
+        cur_dir = Path(dirpath)
+        for fname in filenames:
+            if files_scanned >= MAX_SEARCH_FILES_SCANNED:
+                truncated = True
+                break
+            fpath = cur_dir / fname
+            try:
+                rel_posix = fpath.relative_to(root).as_posix()
+            except ValueError:
+                rel_posix = fname
+            if not _match_glob(rel_posix, fname, glob, case_sensitive):
+                continue
+            if norm_roots and fpath.is_symlink():
+                try:
+                    resolved_file = fpath.resolve()
+                except OSError:
+                    continue
+                if not any(_is_within_root(resolved_file, r) for r in norm_roots):
+                    continue
+            files_scanned += 1
+
+            if compiled is None:
+                try:
+                    sz = fpath.stat().st_size
+                except OSError:
+                    sz = 0
+                line_out = f"{rel_posix} {_fmt_size(sz)}"
+                line_bytes = len(line_out.encode("utf-8", errors="replace")) + 1
+                if len(rows) >= limit or (rows and out_bytes + line_bytes > MAX_SEARCH_OUTPUT_BYTES):
+                    truncated = True
+                    break
+                rows.append(line_out)
+                out_bytes += line_bytes
+                continue
+
+            try:
+                sz = fpath.stat().st_size
+            except OSError:
+                continue
+            if sz > MAX_SEARCH_FILE_BYTES:
+                continue
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if compiled.search(line):
+                    snippet = line.rstrip("\r\n")
+                    if len(snippet) > MAX_SEARCH_LINE_CHARS:
+                        snippet = snippet[:MAX_SEARCH_LINE_CHARS] + "..."
+                    line_out = f"{rel_posix}:{lineno}: {snippet}"
+                    line_bytes = len(line_out.encode("utf-8", errors="replace")) + 1
+                    if len(rows) >= limit or (
+                        rows and out_bytes + line_bytes > MAX_SEARCH_OUTPUT_BYTES
+                    ):
+                        truncated = True
+                        break
+                    rows.append(line_out)
+                    out_bytes += line_bytes
+            if truncated:
+                break
+        if truncated:
+            break
+
+    mode = "content" if compiled is not None else "files"
+    suffix = " truncated" if truncated else ""
+    header = f"SEARCH {root} mode={mode} matches={len(rows)}{suffix}"
+    return "\n".join([header] + rows)
+
+
+def _parse_batch_entry(raw: str) -> tuple[str, int | None, int | None]:
+    cleaned = raw.strip()
+    m = _SLICE_SPEC_RE.match(cleaned)
+    if m:
+        candidate_path = m.group(1)
+        if candidate_path and not (len(candidate_path) == 1 and os.name == "nt"):
+            try:
+                exact_exists = Path(cleaned).expanduser().is_file()
+            except OSError:
+                exact_exists = False
+            if not exact_exists:
+                start_line = int(m.group(2))
+                end_line = int(m.group(3)) if m.group(3) is not None else start_line
+                return candidate_path, start_line, end_line
+    return cleaned, None, None
+
+
+def _read_files_batch_sync(
+    paths: list[str],
+    max_lines_per_file: int,
+    max_total_kb: int,
+    roots: list[Path] | None,
+) -> str:
+    if not isinstance(paths, list) or not paths:
+        raise ToolError("paths must be a non-empty list of file paths")
+    if len(paths) > MAX_BATCH_PATHS:
+        raise ToolError(f"Too many paths ({len(paths)}, max {MAX_BATCH_PATHS})")
+
+    line_cap = max(1, min(1000, int(max_lines_per_file)))
+    total_budget = max(4, min(MAX_BATCH_KB, int(max_total_kb))) * 1024
+
+    sections: list[str] = []
+    used_bytes = 0
+
+    for idx, raw_entry in enumerate(paths):
+        raw_path, start_line, end_line = _parse_batch_entry(str(raw_entry))
+        try:
+            p = _resolve_path(raw_path, roots)
+            if not p.is_file():
+                raise ToolError(f"Not a file: {p}")
+            size = p.stat().st_size
+            if size > MAX_READ_BYTES:
+                raise ToolError(f"File too large ({size} bytes, max {MAX_READ_BYTES})")
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except ToolError as exc:
+            sec = f"=== {raw_entry} [ERR: {exc}] ==="
+            sec_bytes = len(sec.encode("utf-8", errors="replace")) + 2
+            sections.append(sec)
+            used_bytes += sec_bytes
+            continue
+        except OSError as exc:
+            sec = f"=== {raw_entry} [ERR: {exc}] ==="
+            sec_bytes = len(sec.encode("utf-8", errors="replace")) + 2
+            sections.append(sec)
+            used_bytes += sec_bytes
+            continue
+
+        lines = text.splitlines()
+        total_lines = len(lines)
+        file_truncated = False
+        if start_line is not None:
+            s = max(1, start_line)
+            req_e = total_lines if end_line is None else min(total_lines, end_line)
+            if req_e >= s and (req_e - s + 1) > line_cap:
+                e = s + line_cap - 1
+                file_truncated = True
+            else:
+                e = req_e
+            if s > e:
+                body = ""
+                span = f"lines {s}-{e}/{total_lines}"
+            else:
+                body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s, e + 1))
+                span = f"lines {s}-{e}/{total_lines}"
+        else:
+            if total_lines > line_cap:
+                body = "\n".join(lines[:line_cap])
+                file_truncated = True
+                span = f"lines 1-{line_cap}/{total_lines}"
+            else:
+                body = text
+                span = f"lines 1-{total_lines}/{total_lines}"
+
+        header = f"=== {p} ({span}{', truncated' if file_truncated else ''}) ==="
+        sec = f"{header}\n{body}" if body else header
+        sec_encoded = sec.encode("utf-8", errors="replace")
+        remaining = total_budget - used_bytes
+        if remaining <= 0:
+            skipped = len(paths) - idx
+            sections.append(
+                f"[truncated: total batch budget ({total_budget} bytes) reached; {skipped} file(s) skipped]"
+            )
+            break
+        if len(sec_encoded) > remaining:
+            clipped = sec_encoded[:remaining].decode("utf-8", errors="ignore")
+            skipped = len(paths) - idx - 1
+            tail_note = (
+                f"\n[truncated: total batch budget ({total_budget} bytes) reached"
+                + (f"; {skipped} remaining file(s) skipped]" if skipped else "]")
+            )
+            sections.append(clipped + tail_note)
+            break
+        sections.append(sec)
+        used_bytes += len(sec_encoded) + 2
+
+    return "\n\n".join(sections)
+
+
 def register_fs_tools(
     mcp: MCPServer,
     allowed_roots: list[Path] | None = None,
     stop_guard: Any | None = None,
 ) -> None:
-    """Register all 7 local filesystem tools on the given MCPServer."""
+    """Register all 9 local filesystem tools on the given MCPServer."""
     normalized_roots = _normalize_roots(allowed_roots)
 
     @mcp.tool()
@@ -375,12 +616,12 @@ def register_fs_tools(
         start_line: int | None = None,
         end_line: int | None = None,
     ) -> str:
-        """Read a UTF-8 local text file, optionally specifying 1-based inclusive start_line/end_line."""
+        """Read UTF-8 file (optional 1-based start_line/end_line)."""
         return await asyncio.to_thread(_read_sync, path, start_line, end_line, normalized_roots)
 
     @mcp.tool()
     async def write_file(path: str, content: str, append: bool = False) -> str:
-        """Create/overwrite or append to a local UTF-8 file (parent directories created automatically)."""
+        """Write or append UTF-8 file (auto-creates parent dirs)."""
         return await asyncio.to_thread(
             _write_sync, path, content, append, normalized_roots, stop_guard
         )
@@ -392,19 +633,19 @@ def register_fs_tools(
         new_text: str,
         replace_all: bool = False,
     ) -> str:
-        """Replace exact text inside a local file (handles CRLF automatically)."""
+        """Replace exact text in file (CRLF-aware)."""
         return await asyncio.to_thread(
             _edit_sync, path, old_text, new_text, replace_all, normalized_roots, stop_guard
         )
 
     @mcp.tool()
     async def list_directory(path: str = ".", show_hidden: bool = True) -> str:
-        """List files and subdirectories in a local directory."""
+        """List directory entries."""
         return await asyncio.to_thread(_list_sync, path, show_hidden, normalized_roots)
 
     @mcp.tool()
     async def mkdir(path: str) -> str:
-        """Create a local directory recursively (equivalent to mkdir -p)."""
+        """Create directory recursively."""
         return await asyncio.to_thread(_mkdir_sync, path, normalized_roots, stop_guard)
 
     @mcp.tool()
@@ -413,7 +654,7 @@ def register_fs_tools(
         destination: str,
         overwrite: bool = False,
     ) -> str:
-        """Move or rename a local file or directory."""
+        """Move or rename file/directory."""
         return await asyncio.to_thread(
             _move_sync, source, destination, overwrite, normalized_roots, stop_guard
         )
@@ -424,7 +665,43 @@ def register_fs_tools(
         confirm: bool = False,
         recursive: bool = False,
     ) -> str:
-        """Delete a local file or directory (requires confirm=True; protects drive roots and Windows system directories)."""
+        """Delete file/directory (requires confirm=True; blocks system roots)."""
         return await asyncio.to_thread(
             _delete_sync, path, confirm, recursive, normalized_roots, stop_guard
+        )
+
+    @mcp.tool()
+    async def search_files(
+        path: str = ".",
+        query: str | None = None,
+        glob: str = "*",
+        regex: bool = False,
+        case_sensitive: bool = False,
+        max_results: int = 50,
+    ) -> str:
+        """Search files by glob and/or text/regex content."""
+        return await asyncio.to_thread(
+            _search_files_sync,
+            path,
+            query,
+            glob,
+            regex,
+            case_sensitive,
+            max_results,
+            normalized_roots,
+        )
+
+    @mcp.tool()
+    async def read_files_batch(
+        paths: list[str],
+        max_lines_per_file: int = DEFAULT_BATCH_MAX_LINES,
+        max_total_kb: int = DEFAULT_BATCH_MAX_KB,
+    ) -> str:
+        """Read multiple files in 1 call (supports 'path:start-end' slices)."""
+        return await asyncio.to_thread(
+            _read_files_batch_sync,
+            paths,
+            max_lines_per_file,
+            max_total_kb,
+            normalized_roots,
         )

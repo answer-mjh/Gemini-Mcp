@@ -132,7 +132,7 @@ async def run_tests() -> None:
             async with ClientSession(read, write) as session:
                 await session.initialize()
 
-                # 1. Tool list
+                # 1. Tool list + slim schema invariants (no outputSchema/title/default:null; types/enums/items preserved)
                 tools_res = await session.list_tools()
                 tool_names = sorted(t.name for t in tools_res.tools)
                 expected = sorted([
@@ -142,7 +142,41 @@ async def run_tests() -> None:
                     "screenshot", "set_window_state", "uia_action", "wait_text",
                 ])
                 assert tool_names == expected, f"Tool mismatch: {tool_names}"
-                print(f"[PASS] list_tools ({len(tool_names)} tools)")
+
+                def _assert_slim_node(node: object, path: str) -> None:
+                    if isinstance(node, dict):
+                        assert "title" not in node, f"Unexpected 'title' in {path}: {node}"
+                        assert not ("default" in node and node["default"] is None), (
+                            f"Unexpected 'default: null' in {path}: {node}"
+                        )
+                        for k, v in node.items():
+                            _assert_slim_node(v, f"{path}.{k}")
+                    elif isinstance(node, list):
+                        for i, v in enumerate(node):
+                            _assert_slim_node(v, f"{path}[{i}]")
+
+                tools_by_name = {t.name: t.model_dump(by_alias=True, exclude_none=False) for t in tools_res.tools}
+                for tname, tdict in tools_by_name.items():
+                    assert tdict.get("outputSchema") is None, f"Expected outputSchema stripped on {tname}: {tdict}"
+                    schema = tdict["inputSchema"]
+                    assert schema.get("type") == "object", f"Missing object type on {tname}: {schema}"
+                    _assert_slim_node(schema, tname)
+
+                ma_props = tools_by_name["mouse_action"]["inputSchema"]["properties"]
+                assert ma_props["action"]["type"] == "string" and set(ma_props["action"]["enum"]) == {
+                    "click", "move", "drag", "scroll"
+                }
+                assert ma_props["coord_space"]["default"] == "screen" and set(ma_props["coord_space"]["enum"]) == {
+                    "screen", "screenshot", "relative"
+                }
+                assert ma_props["horizontal"]["type"] == "boolean" and ma_props["horizontal"]["default"] is False
+                assert ma_props["x"]["type"] == "integer" and "default" not in ma_props["x"]
+                shot_props = tools_by_name["screenshot"]["inputSchema"]["properties"]
+                assert shot_props["fmt"]["enum"] == ["webp", "jpeg", "png"]
+                assert shot_props["region"]["type"] == "array" and shot_props["region"]["items"]["type"] == "integer"
+                ba_props = tools_by_name["batch_actions"]["inputSchema"]["properties"]
+                assert ba_props["steps"]["type"] == "array" and ba_props["steps"]["items"]["type"] == "object"
+                print(f"[PASS] list_tools ({len(tool_names)} tools, slim schema verified)")
 
                 # 2. get_status
                 status = json.loads(_text(await session.call_tool("get_status", {})))
@@ -196,6 +230,38 @@ async def run_tests() -> None:
                 ))
                 assert inv_res == "OK", f"Unexpected uia_action invoke result: {inv_res!r}"
                 assert test_win.clicked.wait(timeout=2.0), "Button WM_COMMAND was not triggered by background UIA invoke"
+
+                # Verify single-turn post-action observation (uia_action after='observe' + batch_actions after='screenshot')
+                test_win.clicked.clear()
+                closed_obs = _text(await session.call_tool(
+                    "uia_action",
+                    {
+                        "hwnd": hwnd,
+                        "ref": edit_ref,
+                        "action": "set_value",
+                        "value": "closed-loop-ok",
+                        "after": "observe",
+                        "settle_ms": 20,
+                    },
+                ))
+                assert closed_obs.startswith("OK\nWIN hwnd="), f"Expected closed-loop observe output: {closed_obs!r}"
+
+                batch_shot = await session.call_tool(
+                    "batch_actions",
+                    {
+                        "steps": [
+                            {"action": "uia", "hwnd": hwnd, "ref": btn_ref, "op": "invoke"},
+                        ],
+                        "after": "screenshot",
+                        "settle_ms": 20,
+                    },
+                )
+                batch_shot_txt = _text(batch_shot)
+                batch_shot_imgs = [c for c in batch_shot.content if getattr(c, "type", None) == "image"]
+                assert test_win.clicked.wait(timeout=2.0), "batch_actions UIA invoke did not trigger button"
+                assert batch_shot_txt.startswith("OK 1/1\nIMG ") and len(batch_shot_imgs) == 1 and batch_shot_imgs[0].mime_type == "image/webp", (
+                    f"Expected closed-loop WebP screenshot from batch_actions: {batch_shot_txt!r}"
+                )
                 ct.windll.user32.GetCursorPos(ct.byref(pt_after))
                 # Verify uia_action did not warp the physical cursor onto the test window (allow tiny human mouse jitter)
                 if not (80 <= pt_before.x <= 560 and 80 <= pt_before.y <= 340):
@@ -452,7 +518,35 @@ async def run_tests() -> None:
                     assert win_mod.idle_input_ms() >= 60000, "Synthetic input should be exempted from idle check"
                 finally:
                     win_mod._get_last_input_info = orig_get_lii  # type: ignore[assignment]
-                print("[PASS] input gap (idle_input_ms + USER_ACTIVE + quiet_ms=0 + synthetic exemption)")
+                # Verify DESKTOP_LITE_INPUT_GAP_MS env override & capture_image webp_method/env
+                prev_gap_env = os.environ.get("DESKTOP_LITE_INPUT_GAP_MS")
+                prev_webp_env = os.environ.get("DESKTOP_LITE_WEBP_METHOD")
+                try:
+                    os.environ["DESKTOP_LITE_INPUT_GAP_MS"] = "0"
+                    assert win_mod.default_input_gap_ms() == 0
+                    orig_idle_fn2 = win_mod.idle_input_ms
+                    try:
+                        win_mod.idle_input_ms = lambda: 5  # type: ignore[assignment]
+                        win_mod.wait_for_input_gap(quiet_ms=None, max_wait_ms=20)
+                    finally:
+                        win_mod.idle_input_ms = orig_idle_fn2  # type: ignore[assignment]
+                    os.environ["DESKTOP_LITE_INPUT_GAP_MS"] = "75"
+                    assert win_mod.default_input_gap_ms() == 75
+
+                    os.environ["DESKTOP_LITE_WEBP_METHOD"] = "0"
+                    assert win_mod.default_webp_method() == 0
+                    cap_m0 = win_mod.capture_image(hwnd, max_edge=240, fmt="webp", webp_method=0)
+                    assert cap_m0["mime"] == "image/webp" and len(cap_m0["bytes"]) > 30
+                finally:
+                    if prev_gap_env is None:
+                        os.environ.pop("DESKTOP_LITE_INPUT_GAP_MS", None)
+                    else:
+                        os.environ["DESKTOP_LITE_INPUT_GAP_MS"] = prev_gap_env
+                    if prev_webp_env is None:
+                        os.environ.pop("DESKTOP_LITE_WEBP_METHOD", None)
+                    else:
+                        os.environ["DESKTOP_LITE_WEBP_METHOD"] = prev_webp_env
+                print("[PASS] input gap (idle_input_ms + USER_ACTIVE + quiet_ms=0 + env override + synthetic exemption + webp_method)")
 
                 # 12. Phase 3: UIA delta bloat fallback + unreadable header + restore_bg
                 fake_hwnd_dsl = 77777777

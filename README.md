@@ -3,7 +3,7 @@
 面向 **Gemini CLI / Antigravity / Gemini App** 的轻量化本地与远程 MCP Server 集合，包含两个可独立使用的模块：
 
 1. **[`local-fs`](./src/)**（TypeScript + `stdio`）：4 个本地文件读写/编辑/目录列举工具，支持 `allowedRoots` 沙箱白名单。
-2. **[`agy-computeruse`](./agy-computeruse/)**（Python + Windows）：轻量化 Windows 桌面操控与远程 HTTPS 完全访问 MCP，支持本地 `stdio`（16 个桌面工具）与远程 HTTPS（24 个工具：16 桌面 + 7 本地文件 + 1 受控终端），内置防截屏视觉反馈、原生/PIL 虚拟指针与全局 `Esc` 急停。
+2. **[`agy-computeruse`](./agy-computeruse/)**（Python + Windows）：轻量化 Windows 桌面操控与远程 HTTPS 完全访问 MCP，支持本地 `stdio`（16 个桌面工具）与远程 HTTPS 单端点 `/mcp`（26 个工具：16 桌面 + 9 本地文件 + 1 受控终端），内置防截屏视觉反馈、一步闭环动作、Schema 瘦身、后台预热与全局 `Esc` 急停。
 
 ---
 
@@ -82,8 +82,8 @@ npm test
 
 ## 二、`agy-computeruse`（Windows 桌面操控 & 远程 HTTPS MCP）
 
-- **本地 `stdio` 模式（16 工具）**：纯 Python 单进程，免装常驻 GUI，由 Antigravity 按需拉起；支持后台 UIA 控件操控、`PrintWindow` 后台截屏（默认 WebP）、系统原生 WinRT OCR、`click_text` / `coord_space='screenshot'` 精准点击、`restore_bg` 后台还原、键鼠/批量动作、剪贴板保护与 `tools/list` Schema 瘦身。
-- **远程 HTTPS 模式（24 工具）**：在 16 个桌面工具基础上融合 7 个文件管理工具与 1 个受控 `shell_run`，通过 Streamable HTTP `/mcp` + OAuth 2.1（PKCE S256 + 30 天 Refresh Token 持久化）+ SSH 反向隧道与 Windows 登录静默自启（`pythonw.exe` 无黑框）提供服务。
+- **本地 `stdio` 模式（16 工具）**：纯 Python 单进程，免装常驻 GUI，由 Antigravity 按需拉起；支持后台 UIA 控件操控、`PrintWindow` 后台截屏（默认 WebP `BILINEAR + method=0`）、系统原生 WinRT OCR、`click_text` / `coord_space='screenshot'` 精准点击、`restore_bg` 后台还原、一步闭环 `after='observe'|'screenshot'`、键鼠/批量动作、剪贴板保护、后台异步预热与 `tools/list` Schema 瘦身。
+- **远程 HTTPS 模式（单端点 `/mcp`，26 工具）**：在 16 个桌面工具基础上融合 9 个文件管理工具（含 `search_files` 与 `read_files_batch` 切片批量读取）与 1 个受控 `shell_run`，通过 Streamable HTTP `/mcp`（`json_response=True` 直出 JSON）+ OAuth 2.1（PKCE S256 + 30 天 Refresh Token 持久化）+ 自备公网 HTTPS 隧道（内置压缩 SSH 反向隧道与 Win32 Job Object 零孤儿守护，或 `--no-tunnel` 搭配 Cloudflare Tunnel / Tailscale Funnel 等外部隧道）与 Windows 登录静默自启（`pythonw.exe` 无黑框）提供服务。
 - **视觉反馈与急停安全**：屏幕边缘流光 + 顶部状态胶囊（Win11 `WDA_EXCLUDEFROMCAPTURE` 防入镜，先设亲和再加 `WS_EX_LAYERED`）+ 原生 `dsh-cua-animator.exe` 指针（自动降级 PIL 虚拟光标，全屏截图/OCR 前自动清屏）+ 全局 `Esc` 急停。
 
 完整安装、配置、自启与实测基准见：
@@ -103,14 +103,14 @@ npm test
 │   ├── win_api.py                        # Win32 窗口/截屏/键鼠/剪贴板/输入间隔/Esc 急停
 │   ├── uia_ocr.py                        # COM UIAutomation 后台操控 + WinRT OCR + DSL Diff
 │   ├── overlay.py                        # 防截屏边缘流光/状态胶囊 + 原生/PIL 虚拟指针
-│   ├── fs_tools.py                       # 远程模式 7 个文件读写与目录管理工具
+│   ├── fs_tools.py                       # 远程模式 9 个文件检索/批量切片/读写与目录管理工具
 │   ├── shell_tools.py                    # 远程模式受控 shell_run 工具
-│   ├── remote_https.py                   # 远程 24 工具 Streamable HTTP + OAuth 2.1 + SSH 隧道
+│   ├── remote_https.py                   # 远程 26 工具 Streamable HTTP + OAuth 2.1 + 压缩 SSH 隧道
 │   ├── remote_config.example.json        # 远程配置脱敏模板
 │   ├── install_autostart.ps1             # Windows 登录静默自启注册脚本
 │   ├── uninstall_autostart.ps1           # Windows 登录静默自启卸载脚本
-│   ├── test_desktop_lite.py              # 本地桌面 13 项 E2E 测试
-│   ├── test_remote_https.py              # 远程 HTTPS 10 项 E2E 测试
+│   ├── test_desktop_lite.py              # 本地桌面 15 项 E2E 测试
+│   ├── test_remote_https.py              # 远程 HTTPS 11 项 E2E 测试
 │   ├── bench_compare.py                  # 与原版体积/耗时/Token 对比脚本
 │   ├── README.md                         # agy-computeruse 使用指南
 │   └── MODIFICATION_AND_BENCHMARK.md     # 改造过程与实测对比报告

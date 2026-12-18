@@ -444,31 +444,54 @@ def resolve_window(hwnd: int | None = None, title_contains: str | None = None, p
     return fg
 
 
+def _wait_window_predicate(pred: Any, timeout_s: float = 0.06, step_s: float = 0.01) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if pred():
+                return
+        except Exception:
+            return
+        time.sleep(step_s)
+
+
 def set_window_state(hwnd: int, state: str) -> dict[str, Any]:
     info = window_info(hwnd)
     if not info:
         raise ValueError(f"Window hwnd={hwnd} not found.")
     before_fg = foreground_hwnd()
     s = state.lower()
+    h_int = int(hwnd)
     if s == "focus":
         if info["minimized"]:
             _show_win(hwnd, 9)  # SW_RESTORE
-            time.sleep(0.08)
-        _set_fg(hwnd)
+            _wait_window_predicate(lambda: not _is_iconic(hwnd))
+        if foreground_hwnd() != h_int:
+            _set_fg(hwnd)
+            _wait_window_predicate(lambda: foreground_hwnd() == h_int)
     elif s == "minimize":
-        _show_win(hwnd, 6)  # SW_MINIMIZE
+        if not info["minimized"]:
+            _show_win(hwnd, 6)  # SW_MINIMIZE
+            _wait_window_predicate(lambda: bool(_is_iconic(hwnd)))
     elif s == "maximize":
-        _show_win(hwnd, 3)  # SW_MAXIMIZE
+        if not info["maximized"]:
+            _show_win(hwnd, 3)  # SW_MAXIMIZE
+            _wait_window_predicate(lambda: bool(_is_zoomed(hwnd)))
     elif s == "restore":
-        _show_win(hwnd, 9)  # SW_RESTORE
+        if info["minimized"] or info["maximized"]:
+            _show_win(hwnd, 9)  # SW_RESTORE
+            _wait_window_predicate(lambda: not _is_iconic(hwnd) and not _is_zoomed(hwnd))
     elif s == "restore_bg":
-        _show_win(hwnd, 4)  # SW_SHOWNOACTIVATE
+        if info["minimized"]:
+            _show_win(hwnd, 4)  # SW_SHOWNOACTIVATE
+            _wait_window_predicate(lambda: not _is_iconic(hwnd))
+        else:
+            _show_win(hwnd, 4)
     elif s == "close":
         _post_msg(hwnd, 0x0010, 0, 0)  # WM_CLOSE
         return {**info, "requested_state": "close", "foreground_changed": foreground_hwnd() != before_fg}
     else:
         raise ValueError(f"Unsupported window state: {state!r}. Use focus/minimize/maximize/restore/restore_bg/close.")
-    time.sleep(0.08)
     after = window_info(hwnd) or info
     return {**after, "foreground_changed": foreground_hwnd() != before_fg}
 
@@ -534,7 +557,7 @@ def _capture_window_printwindow(hwnd: int, info: dict[str, Any] | None = None) -
     from PIL import Image
 
     bgra, w, h = res
-    return Image.frombuffer("RGB", (w, h), bgra, "raw", "BGRX", 0, 1).copy()
+    return Image.frombuffer("RGB", (w, h), bgra, "raw", "BGRX", 0, 1)
 
 
 def _pil_to_bgra(img: Any) -> bytes:
@@ -575,12 +598,24 @@ _screenshot_lock = threading.Lock()
 _screenshot_cache: dict[int, dict[str, Any]] = {}
 
 
+def default_webp_method(default: int = 0) -> int:
+    raw = os.environ.get("DESKTOP_LITE_WEBP_METHOD")
+    if raw is not None:
+        try:
+            val = int(raw.strip())
+            return max(0, min(6, val))
+        except ValueError:
+            pass
+    return max(0, min(6, int(default)))
+
+
 def capture_image(
     hwnd: int | None = None,
     *,
     max_edge: int = 1024,
     fmt: str = "webp",
     quality: int = 70,
+    webp_method: int | None = None,
     region: list[int] | None = None,
 ) -> dict[str, Any]:
     from PIL import Image, ImageGrab
@@ -594,10 +629,14 @@ def capture_image(
         img = _capture_window_printwindow(hwnd, info=info)
         if img is None:
             left, top, right, bottom = info["rect"]
-            img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True).convert("RGB")
+            img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
         origin = (info["rect"][0], info["rect"][1])
     else:
-        img = ImageGrab.grab(all_screens=False).convert("RGB")
+        img = ImageGrab.grab(all_screens=False)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
         origin = (0, 0)
 
     orig_w, orig_h = img.size
@@ -620,7 +659,7 @@ def capture_image(
     scale = 1.0
     if max_edge > 0 and max(orig_w, orig_h) > max_edge:
         scale = max_edge / float(max(orig_w, orig_h))
-        img = img.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+        img = img.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.Resampling.BILINEAR)
 
     out = BytesIO()
     fmt_lower = fmt.lower()
@@ -631,7 +670,12 @@ def capture_image(
         img.save(out, format="JPEG", quality=max(30, min(95, quality)))
         mime = "image/jpeg"
     else:
-        img.save(out, format="WEBP", quality=max(30, min(95, quality)), method=1)
+        eff_method = (
+            default_webp_method(0)
+            if webp_method is None
+            else max(0, min(6, int(webp_method)))
+        )
+        img.save(out, format="WEBP", quality=max(30, min(95, quality)), method=eff_method)
         mime = "image/webp"
 
     key = int(hwnd) if hwnd is not None else 0
@@ -813,7 +857,7 @@ def wait_for_input_gap(
     quiet_ms: int | None = None,
     max_wait_ms: int = 1500,
     *,
-    poll_ms: int = 50,
+    poll_ms: int = 20,
     stop_guard: StopGuard | None = None,
 ) -> None:
     target_quiet = default_input_gap_ms(500) if quiet_ms is None else max(0, int(quiet_ms))
