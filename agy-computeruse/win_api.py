@@ -15,7 +15,6 @@ from typing import Any
 user32 = ct.WinDLL("user32", use_last_error=True)
 gdi32 = ct.WinDLL("gdi32", use_last_error=True)
 kernel32 = ct.WinDLL("kernel32", use_last_error=True)
-psapi = ct.WinDLL("psapi", use_last_error=True)
 try:
     dwmapi: Any = ct.WinDLL("dwmapi", use_last_error=True)
 except Exception:
@@ -297,18 +296,36 @@ class StopGuard:
 
 
 # --- Window enumeration & state ---
+_PID_CACHE_TTL_S = 30.0
+_MAX_PID_CACHE = 256
+_pid_cache_lock = threading.Lock()
+_pid_name_cache: dict[int, tuple[float, str]] = {}
+
+
 def _process_name(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    now = time.monotonic()
+    with _pid_cache_lock:
+        cached = _pid_name_cache.get(pid)
+        if cached is not None and (now - cached[0]) < _PID_CACHE_TTL_S:
+            return cached[1]
     handle = _open_proc(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return ""
     try:
         buf = ct.create_unicode_buffer(512)
         size = wt.DWORD(len(buf))
-        if _query_proc_name(handle, 0, buf, ct.byref(size)):
-            return os.path.basename(buf.value)
-        return ""
+        name = os.path.basename(buf.value) if _query_proc_name(handle, 0, buf, ct.byref(size)) else ""
     finally:
         _close_handle(handle)
+    if name:
+        with _pid_cache_lock:
+            _pid_name_cache.pop(pid, None)
+            _pid_name_cache[pid] = (now, name)
+            while len(_pid_name_cache) > _MAX_PID_CACHE:
+                _pid_name_cache.pop(next(iter(_pid_name_cache)), None)
+    return name
 
 
 def foreground_hwnd() -> int:
@@ -612,9 +629,9 @@ def default_webp_method(default: int = 0) -> int:
 def capture_image(
     hwnd: int | None = None,
     *,
-    max_edge: int = 1024,
+    max_edge: int = 896,
     fmt: str = "webp",
-    quality: int = 70,
+    quality: int = 58,
     webp_method: int | None = None,
     region: list[int] | None = None,
 ) -> dict[str, Any]:
@@ -757,11 +774,6 @@ def resolve_point(
         py = top + int(min(y / 1000.0 * height, max(0, height - 1)))
         return px, py
     raise ValueError(f"Unsupported coord_space: {coord_space!r}. Use screen/screenshot/relative.")
-
-
-def capture_raw_png(hwnd: int | None = None) -> tuple[bytes, tuple[int, int]]:
-    res = capture_image(hwnd, max_edge=0, fmt="png")
-    return res["bytes"], (res["origin"][0], res["origin"][1])
 
 
 # --- Mouse & Keyboard via SendInput ---
@@ -1018,6 +1030,9 @@ def mouse_click(
                 try:
                     time.sleep(_WIN_MOUSE_HOLD_S)
                 finally:
+                    # Re-assert pointer inside target before UP in case a top-level overlay show
+                    # caused win32k to synthesize an out-of-bounds WM_MOUSEMOVE during capture.
+                    _post_msg(recipient, _WM_MOUSEMOVE, mk_flag, lp)
                     up_posted = bool(_post_msg(recipient, up_msg, 0, lp))
                 if not up_posted:
                     ok = False

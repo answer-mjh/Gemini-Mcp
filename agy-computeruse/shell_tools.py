@@ -31,9 +31,20 @@ import fs_tools
 MIN_TIMEOUT_S = 1
 DEFAULT_TIMEOUT_S = 30
 MAX_TIMEOUT_S = 180
-DEFAULT_MAX_KB = 16
+DEFAULT_MAX_KB = 8
 MAX_MAX_KB = 128
 MAX_OUTPUT_BYTES = MAX_MAX_KB * 1024
+
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def _clean_shell_output(text: str) -> str:
+    """Strip PowerShell table trailing spaces and collapse 3+ consecutive blank lines."""
+    if not text:
+        return ""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "\n".join(line.rstrip(" \t") for line in norm.split("\n"))
+    return _MULTI_BLANK_RE.sub("\n\n", cleaned)
 
 PS_UTF8_PREAMBLE = (
     "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
@@ -285,8 +296,8 @@ def _run_shell_sync(
             out_raw, err_raw = b"", b""
 
     duration_ms = int((time.monotonic() - started) * 1000)
-    stdout_text = (out_raw or b"").decode("utf-8", errors="replace")
-    stderr_text = (err_raw or b"").decode("utf-8", errors="replace")
+    stdout_text = _clean_shell_output((out_raw or b"").decode("utf-8", errors="replace"))
+    stderr_text = _clean_shell_output((err_raw or b"").decode("utf-8", errors="replace"))
     stdout_text, stderr_text, truncated = truncate_output(
         stdout_text, stderr_text, max_bytes
     )

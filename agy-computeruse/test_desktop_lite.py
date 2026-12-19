@@ -169,10 +169,18 @@ async def run_tests() -> None:
                 assert ma_props["coord_space"]["default"] == "screen" and set(ma_props["coord_space"]["enum"]) == {
                     "screen", "screenshot", "relative"
                 }
-                assert ma_props["horizontal"]["type"] == "boolean" and ma_props["horizontal"]["default"] is False
+                assert ma_props["horizontal"]["type"] == "boolean" and "default" not in ma_props["horizontal"]
                 assert ma_props["x"]["type"] == "integer" and "default" not in ma_props["x"]
+                assert set(ma_props["after"]["enum"]) == {"observe", "ocr", "screenshot"}
+                assert set(tools_by_name["keyboard_action"]["inputSchema"]["properties"]["after"]["enum"]) == {
+                    "observe", "ocr", "screenshot"
+                }
+                assert set(tools_by_name["set_window_state"]["inputSchema"]["properties"]["after"]["enum"]) == {
+                    "observe", "ocr", "screenshot"
+                }
                 shot_props = tools_by_name["screenshot"]["inputSchema"]["properties"]
                 assert shot_props["fmt"]["enum"] == ["webp", "jpeg", "png"]
+                assert shot_props["max_edge"]["default"] == 896
                 assert shot_props["region"]["type"] == "array" and shot_props["region"]["items"]["type"] == "integer"
                 ba_props = tools_by_name["batch_actions"]["inputSchema"]["properties"]
                 assert ba_props["steps"]["type"] == "array" and ba_props["steps"]["items"]["type"] == "object"
@@ -291,7 +299,48 @@ async def run_tests() -> None:
                 ocr_text = _text(await session.call_tool("read_ocr", {"hwnd": hwnd}))
                 assert ocr_text.startswith("OCR lang="), f"Unexpected OCR output:\n{ocr_text}"
                 assert "DesktopLite" in ocr_text or "RunAction" in ocr_text or "nunAction" in ocr_text, f"OCR missed text:\n{ocr_text}"
-                print(f"[PASS] screenshot (WebP + region=200x100) + read_ocr (compact_chars={len(ocr_text)})")
+                ocr_lines = [ln for ln in ocr_text.splitlines()[1:] if "|" in ln]
+                assert ocr_lines and len(ocr_lines[0].rsplit("|", 1)[1].split(",")) == 2, (
+                    f"Expected compact text|cx,cy OCR format:\n{ocr_text}"
+                )
+                # Second unchanged read_ocr hits frame cache and returns compact delta
+                t_ocr2 = time.monotonic()
+                ocr_delta = _text(await session.call_tool("read_ocr", {"hwnd": hwnd}))
+                ocr2_ms = (time.monotonic() - t_ocr2) * 1000.0
+                assert "(delta: no changes)" in ocr_delta and len(ocr_delta) < 100, (
+                    f"Expected compact OCR delta: {ocr_delta!r}"
+                )
+                ocr_box = _text(await session.call_tool("read_ocr", {"hwnd": hwnd, "delta": False, "box": True}))
+                box_lines = [ln for ln in ocr_box.splitlines()[1:] if "|" in ln]
+                assert box_lines and len(box_lines[0].rsplit("|", 1)[1].split(",")) == 4, (
+                    f"Expected text|x1,y1,x2,y2 when box=True:\n{ocr_box}"
+                )
+                # Verify closed-loop mouse_action after='ocr' and UIA unreadable field presence
+                ma_ocr_txt = _text(
+                    await session.call_tool(
+                        "mouse_action",
+                        {
+                            "action": "move",
+                            "x": 100,
+                            "y": 100,
+                            "hwnd": hwnd,
+                            "coord_space": "relative",
+                            "wait_idle_ms": 0,
+                            "after": "ocr",
+                            "settle_ms": 10,
+                        },
+                    )
+                )
+                assert ma_ocr_txt.startswith("OK\nOCR lang="), f"Unexpected mouse_action after='ocr': {ma_ocr_txt!r}"
+                import uia_ocr as uia_mod
+                obs_raw = uia_mod.inspect_window_uia(hwnd, max_nodes=20)
+                assert "unreadable" in obs_raw and isinstance(obs_raw["unreadable"], int), (
+                    f"Missing unreadable field in inspect_window_uia: {obs_raw.keys()}"
+                )
+                print(
+                    f"[PASS] screenshot (WebP + region=200x100) + read_ocr "
+                    f"(compact={len(ocr_text)}B, delta={len(ocr_delta)}B in {ocr2_ms:.1f}ms, after=ocr ok)"
+                )
 
                 # 7. emergency_stop & resume_control
                 stopped = json.loads(_text(await session.call_tool("emergency_stop", {})))

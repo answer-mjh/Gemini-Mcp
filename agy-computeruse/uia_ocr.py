@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from array import array
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
 import threading
 from typing import Any, Callable, TypeVar
+import zlib
 
 from win_api import capture_bgra, window_info
 
@@ -239,6 +240,7 @@ def _inspect_window_uia_impl(
         "window": info,
         "count": len(elements),
         "truncated": truncated,
+        "unreadable": unreadable,
         "elements": elements,
     }
 
@@ -550,7 +552,7 @@ def ocr_bgra(
         nw = max(1, int(w * scale))
         nh = max(1, int(h * scale))
         src = Image.frombuffer("RGBA", (w, h), bgra, "raw", "BGRA", 0, 1)
-        resized = src.resize((nw, nh), Image.Resampling.BICUBIC)
+        resized = src.resize((nw, nh), Image.Resampling.BILINEAR)
         w, h = resized.size
         pixels = resized.tobytes("raw", "BGRA")
 
@@ -601,9 +603,91 @@ def ocr_png_bytes(png_bytes: bytes, origin: tuple[int, int] = (0, 0)) -> dict[st
     return ocr_bgra(bgra, w, h, origin)
 
 
+_MAX_OCR_FRAME_CACHE = 8
+_MAX_OCR_PREV = 16
+_ocr_cache_lock = threading.Lock()
+_ocr_frame_cache: dict[tuple[int, int, int, int, int, int], dict[str, Any]] = {}
+_ocr_prev: dict[tuple[int, bool], list[str]] = {}
+
+
+def _bgra_fingerprint(bgra: bytes) -> int:
+    """Fast exact C-level CRC32 fingerprint for zero-false-hit OCR frame reuse."""
+    return zlib.crc32(bgra)
+
+
 def read_ocr(hwnd: int | None = None) -> dict[str, Any]:
     bgra, w, h, origin = capture_bgra(hwnd)
-    return ocr_bgra(bgra, w, h, origin)
+    key = (int(hwnd) if hwnd is not None else 0, w, h, origin[0], origin[1], _bgra_fingerprint(bgra))
+    with _ocr_cache_lock:
+        cached = _ocr_frame_cache.get(key)
+        if cached is not None:
+            _ocr_frame_cache.pop(key, None)
+            _ocr_frame_cache[key] = cached
+            return {**cached, "cached": True}
+    res = ocr_bgra(bgra, w, h, origin)
+    with _ocr_cache_lock:
+        _ocr_frame_cache.pop(key, None)
+        _ocr_frame_cache[key] = res
+        while len(_ocr_frame_cache) > _MAX_OCR_FRAME_CACHE:
+            _ocr_frame_cache.pop(next(iter(_ocr_frame_cache)), None)
+    return {**res, "cached": False}
+
+
+def format_ocr_dsl(
+    res: dict[str, Any],
+    *,
+    hwnd: int | None = None,
+    delta: bool = True,
+    box: bool = False,
+) -> str:
+    """Format OCR lines into compact pipe DSL (`text|cx,cy` by default) with optional per-window delta diff."""
+    lines_fmt: list[str] = []
+    for line in res["lines"]:
+        r = line["rect"]
+        clean = line["text"].replace("\r", " ").replace("\n", " ").replace("|", "/").strip()
+        if not clean:
+            continue
+        if box:
+            lines_fmt.append(f"{clean}|{r[0]},{r[1]},{r[2]},{r[3]}")
+        else:
+            cx, cy = (r[0] + r[2]) // 2, (r[1] + r[3]) // 2
+            lines_fmt.append(f"{clean}|{cx},{cy}")
+
+    header = f"OCR lang={res['language']} hwnd={hwnd} lines={len(lines_fmt)}"
+    full_text = header if not lines_fmt else header + "\n" + "\n".join(lines_fmt)
+
+    prev_key = (int(hwnd) if hwnd is not None else 0, bool(box))
+    with _ocr_cache_lock:
+        prev_lines = _ocr_prev.get(prev_key)
+        _ocr_prev.pop(prev_key, None)
+        _ocr_prev[prev_key] = lines_fmt
+        while len(_ocr_prev) > _MAX_OCR_PREV:
+            _ocr_prev.pop(next(iter(_ocr_prev)), None)
+
+    if delta and prev_lines is not None:
+        prev_rem = Counter(prev_lines)
+        added: list[str] = []
+        for ln in lines_fmt:
+            if prev_rem[ln] > 0:
+                prev_rem[ln] -= 1
+            else:
+                added.append(f"+{ln}")
+        cur_rem = Counter(lines_fmt)
+        removed: list[str] = []
+        for ln in prev_lines:
+            if cur_rem[ln] > 0:
+                cur_rem[ln] -= 1
+            else:
+                removed.append(f"-{ln}")
+        changes = added + removed
+        if not changes:
+            return f"OCR lang={res['language']} hwnd={hwnd} (delta: no changes)"
+        delta_text = f"{header} [delta]\n" + "\n".join(changes)
+        if len(delta_text) >= len(full_text):
+            return full_text
+        return delta_text
+
+    return full_text
 
 
 def find_text_matches(query: str, hwnd: int | None = None) -> list[dict[str, Any]]:

@@ -72,9 +72,9 @@ REMOTE_SERVER_NAME = "gemini-mcp"
 REMOTE_SERVER_INSTRUCTIONS = (
     "Windows desktop, local FS, and shell MCP (gemini-mcp). "
     "Minimize turns: skip list_windows when title_contains/process is known; "
-    "pass after='observe' or 'screenshot' on batch_actions/uia_action/click_text to get post-action UI in the same turn; "
-    "prefer search_files + read_files_batch for files, batch_actions for multi-step GUI, and shell_run for commands. "
-    "For desktop prefer observe_window + uia_action (fallback: click_text, or screenshot with coord_space='screenshot' "
+    "pass after='observe'|'ocr'|'screenshot' on action tools (batch_actions/uia_action/click_text/mouse_action/keyboard_action/set_window_state) "
+    "to get post-action UI in 1 turn; prefer search_files + read_files_batch for files, batch_actions for multi-step GUI, and shell_run for commands. "
+    "For desktop prefer observe_window + uia_action (fallback: click_text/read_ocr, or screenshot with coord_space='screenshot' "
     "+ mouse/keyboard_action). Press Esc anytime for emergency stop."
 )
 ACCESS_TTL = 24 * 3600
@@ -733,16 +733,15 @@ def _is_google_client(headers: Any) -> bool:
 
 
 async def _google_compatibility(ctx: Any, call_next: Any) -> Any:
-    """Strip outputSchema / structuredContent for Google's Connected Apps MCP client."""
+    """Strip structuredContent on tools/call for Google's Connected Apps MCP client."""
     result = await call_next(ctx)
-    req = getattr(ctx, "request", None)
-    if not isinstance(result, dict) or not _is_google_client(getattr(req, "headers", None)):
-        return result
-    if ctx.method == "tools/call":
+    if (
+        getattr(ctx, "method", None) == "tools/call"
+        and isinstance(result, dict)
+        and "structuredContent" in result
+        and _is_google_client(getattr(getattr(ctx, "request", None), "headers", None))
+    ):
         return {k: v for k, v in result.items() if k != "structuredContent"}
-    if ctx.method == "tools/list" and isinstance(result.get("tools"), list):
-        tools = [{k: v for k, v in t.items() if k != "outputSchema"} for t in result["tools"]]
-        return {**result, "tools": tools}
     return result
 
 

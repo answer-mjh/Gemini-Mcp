@@ -83,7 +83,6 @@ _WM_QUIT = 0x0012
 _WM_APP_SHOW = 0x8001
 _WM_APP_HIDE = 0x8002
 _WM_APP_CLOSE = 0x8003
-_WM_APP_FLASH = 0x8004
 _WM_APP_CURSOR = 0x8005
 _QS_ALLINPUT = 0x04FF
 
@@ -663,14 +662,7 @@ def _draw_runs(
 
 def _rgba_to_premul_bgra(img: Image.Image) -> bytes:
     """Convert PIL RGBA image to premultiplied BGRA bytes expected by UpdateLayeredWindow."""
-    from PIL import Image, ImageChops
-
-    rgba = img.convert("RGBA")
-    r, g, b, a = rgba.split()
-    r_p = ImageChops.multiply(r, a)
-    g_p = ImageChops.multiply(g, a)
-    b_p = ImageChops.multiply(b, a)
-    return Image.merge("RGBA", (b_p, g_p, r_p, a)).tobytes()
+    return img.convert("RGBa").tobytes("raw", "BGRa")
 
 
 def _glow_alpha_and_rgb(
@@ -1280,16 +1272,6 @@ class _PillAnimator:
         return packed
 
 
-def _build_pill_frames(
-    primary_text: str,
-    cancel_text: str,
-    accent: tuple[int, int, int],
-    scale: float = 1.0,
-) -> tuple[int, int, list[bytes]]:
-    anim = _PillAnimator(primary_text, cancel_text, accent, scale=scale)
-    return anim.win_w, anim.win_h, [anim.get_frame(i) for i in range(anim.frame_count)]
-
-
 class ActivityOverlay:
     """Thread-safe Win32 Codex-style screen glow + status pill shown during active MCP control."""
 
@@ -1313,7 +1295,6 @@ class ActivityOverlay:
         self._target_hwnd: int | None = None
         self._target_dirty = False
         self._force_hide = False
-        self._pending_flash: tuple[int, int, str] | None = None
         self._flash_visible = False
         self._pending_cursor: tuple[
             int, int, bool, str, int | None, tuple[int, int] | None
@@ -1402,7 +1383,6 @@ class ActivityOverlay:
             self._hide_deadline = 0.0
             self._target_hwnd = None
             self._target_dirty = False
-            self._pending_flash = None
             self._pending_cursor = None
             tid = self._tid
         if tid:
@@ -1417,7 +1397,6 @@ class ActivityOverlay:
             self._hide_deadline = 0.0
             self._target_hwnd = None
             self._target_dirty = False
-            self._pending_flash = None
             self._pending_cursor = None
             tid = self._tid
             t = self._thread
@@ -1854,8 +1833,6 @@ class ActivityOverlay:
                     self._target_dirty = False
                     target_hwnd = self._target_hwnd
                     text = self._badge_text
-                    pending_flash = self._pending_flash
-                    self._pending_flash = None
                     pending_cursor = self._pending_cursor
                     self._pending_cursor = None
 
@@ -2026,11 +2003,7 @@ class ActivityOverlay:
                         )
                     _sync_cursor_snapshot()
 
-                if pending_flash is not None:
-                    if cached_flash is None:
-                        _ensure_assets(text, target_hwnd)
-                    _trigger_flash(pending_flash[0], pending_flash[1], now)
-                elif flash_active and now >= next_flash_at:
+                if flash_active and now >= next_flash_at:
                     flash_idx += 1
                     if cached_flash is None or flash_idx >= cached_flash.frame_count:
                         _hide_flash()
@@ -2070,7 +2043,6 @@ class ActivityOverlay:
                         if msg.message in (
                             _WM_APP_SHOW,
                             _WM_APP_HIDE,
-                            _WM_APP_FLASH,
                             _WM_APP_CURSOR,
                         ):
                             continue
@@ -2087,13 +2059,11 @@ class ActivityOverlay:
                         force_hide = self._force_hide
                         deadline = self._hide_deadline
                         dirty = self._badge_dirty or self._target_dirty
-                        has_pending_flash = self._pending_flash is not None
                         has_pending_cursor = self._pending_cursor is not None
 
                     if (
                         force_hide
                         or dirty
-                        or has_pending_flash
                         or has_pending_cursor
                         or (want and not is_vis)
                         or (not want and is_vis)

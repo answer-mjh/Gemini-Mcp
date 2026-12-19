@@ -424,14 +424,14 @@ def main() -> None:
             err, txt = _call_tool(base, mcp_headers, 120, "list_directory", {"path": str(nested_dir)})
             assert not err and txt.startswith("DIR ") and "F hello.txt " in txt, f"list_directory compact format failed: {txt}"
 
-            # read_file >64KB default 300-line truncation + explicit start_line/end_line tail read
+            # read_file default 200-line / 24KB truncation (both >24KB and <24KB >200-line files) + explicit tail read
             big_file = nested_dir / "big.txt"
             big_lines = [f"LINE-{i:04d} " + ("x" * 180) for i in range(1, 501)]
             big_file.write_text("\n".join(big_lines), encoding="utf-8")
-            assert big_file.stat().st_size > 65536
+            assert big_file.stat().st_size > 24576
             err, txt = _call_tool(base, mcp_headers, 121, "read_file", {"path": str(big_file)})
-            assert not err and "LINE-0001 " in txt and "LINE-0300 " in txt and "LINE-0301 " not in txt, (
-                f"Expected 300-line head truncation on >64KB file: tail={txt[-200:]!r}"
+            assert not err and "LINE-0001 " in txt and "LINE-0201 " not in txt, (
+                f"Expected 200-line/24KB head truncation on large file: tail={txt[-200:]!r}"
             )
             assert "[truncated: total 500 lines," in txt and "pass start_line/end_line to read more]" in txt, (
                 f"Missing truncation notice: {txt[-200:]!r}"
@@ -443,6 +443,16 @@ def main() -> None:
                 f"Expected explicit tail range read: {txt!r}"
             )
             big_file.unlink()
+
+            many_lines_file = nested_dir / "many_short.txt"
+            many_lines_file.write_text("\n".join(f"S-{i:03d}" for i in range(1, 261)), encoding="utf-8")
+            assert many_lines_file.stat().st_size < 24576
+            err, txt = _call_tool(base, mcp_headers, 123, "read_file", {"path": str(many_lines_file)})
+            assert not err and "S-001" in txt and "S-200" in txt and "S-201" not in txt, (
+                f"Expected 200-line guard on <24KB file: tail={txt[-120:]!r}"
+            )
+            assert "[truncated: total 260 lines," in txt
+            many_lines_file.unlink()
 
             file_b = nested_dir / "renamed.txt"
             err, txt = _call_tool(
@@ -606,6 +616,23 @@ def main() -> None:
             )
             assert not err, f"shell_run cmd failed: {txt}"
             assert txt.startswith("OK rc=0 ") and "shell-cmd-ok" in txt, f"unexpected cmd_res: {txt!r}"
+
+            # Trailing whitespace stripping + collapsing 3+ blank lines
+            err, txt = _call_tool(
+                base,
+                mcp_headers,
+                211,
+                "shell_run",
+                {
+                    "engine": "cmd",
+                    "command": "echo col1   & echo. & echo. & echo. & echo col2   ",
+                    "cwd": str(allowed_dir),
+                    "timeout_s": 10,
+                },
+            )
+            assert not err and "col1\n\ncol2" in txt and "col1   " not in txt and "\n\n\n" not in txt, (
+                f"Expected shell output noise cleanup: {txt!r}"
+            )
 
             # Head+tail truncation when exceeding max_kb
             err, txt = _call_tool(

@@ -21,8 +21,8 @@ except ImportError:  # pragma: no cover - allows pure-Python unit tests without 
 
 
 MAX_READ_BYTES = 10 * 1024 * 1024
-DEFAULT_READ_TRUNC_BYTES = 64 * 1024
-DEFAULT_READ_HEAD_LINES = 300
+DEFAULT_READ_TRUNC_BYTES = 24 * 1024
+DEFAULT_READ_HEAD_LINES = 200
 MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
 MAX_SEARCH_FILES_SCANNED = 5000
 MAX_SEARCH_RESULTS = 200
@@ -170,16 +170,18 @@ def _read_sync(
     if size > MAX_READ_BYTES:
         raise ToolError(f"File too large ({size} bytes, max {MAX_READ_BYTES})")
     text = p.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
     if start_line is None and end_line is None:
-        if size > DEFAULT_READ_TRUNC_BYTES:
-            lines = text.splitlines()
+        if len(lines) > DEFAULT_READ_HEAD_LINES or size > DEFAULT_READ_TRUNC_BYTES:
             head = "\n".join(lines[:DEFAULT_READ_HEAD_LINES])
+            head_bytes = head.encode("utf-8", errors="replace")
+            if len(head_bytes) > DEFAULT_READ_TRUNC_BYTES:
+                head = head_bytes[:DEFAULT_READ_TRUNC_BYTES].decode("utf-8", errors="ignore")
             return (
                 f"{head}\n[truncated: total {len(lines)} lines, {size} bytes; "
                 f"pass start_line/end_line to read more]"
             )
         return text
-    lines = text.splitlines()
     s = max(1, start_line or 1)
     e = min(len(lines), end_line or len(lines))
     if s > e:
@@ -403,50 +405,78 @@ def _search_files_sync(
     norm_roots = _normalize_roots(roots)
 
     compiled: re.Pattern[str] | None = None
+    compiled_bytes: re.Pattern[bytes] | None = None
     if query:
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
             compiled = re.compile(query if regex else re.escape(query), flags)
         except re.error as exc:
             raise ToolError(f"Invalid regex: {exc}") from exc
+        if query.isascii() or case_sensitive or (not regex and query.lower() == query.upper()):
+            try:
+                q_bytes = query.encode("utf-8")
+                compiled_bytes = re.compile(q_bytes if regex else re.escape(q_bytes), flags)
+            except re.error:
+                compiled_bytes = None
 
     rows: list[str] = []
     out_bytes = 0
     files_scanned = 0
     truncated = False
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            (d for d in dirnames if d not in _SKIP_SEARCH_DIRS),
-            key=str.casefold,
-        )
-        filenames.sort(key=str.casefold)
-        cur_dir = Path(dirpath)
-        for fname in filenames:
+    stack: list[tuple[str, str]] = [(str(root), "")]
+    while stack and not truncated:
+        cur_dir_str, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir_str) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        subdirs: list[tuple[str, str]] = []
+        file_entries: list[os.DirEntry[str]] = []
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if name not in _SKIP_SEARCH_DIRS:
+                    child_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    subdirs.append((entry.path, child_rel))
+            else:
+                file_entries.append(entry)
+
+        subdirs.sort(key=lambda item: item[1].casefold(), reverse=True)
+        stack.extend(subdirs)
+        file_entries.sort(key=lambda e: e.name.casefold())
+
+        for entry in file_entries:
             if files_scanned >= MAX_SEARCH_FILES_SCANNED:
                 truncated = True
                 break
-            fpath = cur_dir / fname
-            try:
-                rel_posix = fpath.relative_to(root).as_posix()
-            except ValueError:
-                rel_posix = fname
+            fname = entry.name
+            rel_posix = f"{rel_prefix}/{fname}" if rel_prefix else fname
             if not _match_glob(rel_posix, fname, glob, case_sensitive):
                 continue
-            if norm_roots and fpath.is_symlink():
+            if norm_roots and entry.is_symlink():
                 try:
-                    resolved_file = fpath.resolve()
+                    resolved_file = Path(entry.path).resolve()
                 except OSError:
                     continue
                 if not any(_is_within_root(resolved_file, r) for r in norm_roots):
                     continue
             files_scanned += 1
 
+            try:
+                sz = entry.stat(follow_symlinks=True).st_size
+            except OSError:
+                if compiled is not None:
+                    continue
+                sz = 0
+
             if compiled is None:
-                try:
-                    sz = fpath.stat().st_size
-                except OSError:
-                    sz = 0
                 line_out = f"{rel_posix} {_fmt_size(sz)}"
                 line_bytes = len(line_out.encode("utf-8", errors="replace")) + 1
                 if len(rows) >= limit or (rows and out_bytes + line_bytes > MAX_SEARCH_OUTPUT_BYTES):
@@ -456,17 +486,16 @@ def _search_files_sync(
                 out_bytes += line_bytes
                 continue
 
-            try:
-                sz = fpath.stat().st_size
-            except OSError:
-                continue
             if sz > MAX_SEARCH_FILE_BYTES:
                 continue
             try:
-                raw = fpath.read_bytes()
+                with open(entry.path, "rb") as fh:
+                    raw = fh.read()
             except OSError:
                 continue
             if b"\x00" in raw[:8192]:
+                continue
+            if compiled_bytes is not None and not compiled_bytes.search(raw):
                 continue
             text = raw.decode("utf-8", errors="replace")
             for lineno, line in enumerate(text.splitlines(), start=1):
@@ -485,8 +514,6 @@ def _search_files_sync(
                     out_bytes += line_bytes
             if truncated:
                 break
-        if truncated:
-            break
 
     mode = "content" if compiled is not None else "files"
     suffix = " truncated" if truncated else ""
