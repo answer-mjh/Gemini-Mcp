@@ -9,11 +9,17 @@ head+tail output truncation.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import base64
+import ctypes
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 from typing import Any, Literal
 
@@ -252,6 +258,464 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
+_CHILD_JOB_HANDLE: Any = None
+_JOB_LOCK = threading.Lock()
+
+
+def bind_pid_to_kill_job(pid: int) -> None:
+    """Bind child process to a Win32 Job Object with KILL_ON_JOB_CLOSE so orphans never linger."""
+    global _CHILD_JOB_HANDLE
+    if os.name != "nt" or pid <= 0:
+        return
+    try:
+        from ctypes import wintypes as wt
+
+        with _JOB_LOCK:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            if _CHILD_JOB_HANDLE is None:
+                class _BASIC_LIMIT(ctypes.Structure):
+                    _fields_ = [
+                        ("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wt.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wt.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wt.DWORD),
+                        ("SchedulingClass", wt.DWORD),
+                    ]
+
+                class _IO_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("ReadOperationCount", ctypes.c_uint64),
+                        ("WriteOperationCount", ctypes.c_uint64),
+                        ("OtherOperationCount", ctypes.c_uint64),
+                        ("ReadTransferCount", ctypes.c_uint64),
+                        ("WriteTransferCount", ctypes.c_uint64),
+                        ("OtherTransferCount", ctypes.c_uint64),
+                    ]
+
+                class _EXT_LIMIT(ctypes.Structure):
+                    _fields_ = [
+                        ("BasicLimitInformation", _BASIC_LIMIT),
+                        ("IoInfo", _IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t),
+                    ]
+
+                k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+                k32.CreateJobObjectW.restype = ctypes.c_void_p
+                k32.SetInformationJobObject.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    wt.DWORD,
+                ]
+                k32.SetInformationJobObject.restype = wt.BOOL
+                h_job = k32.CreateJobObjectW(None, None)
+                if not h_job:
+                    return
+                info = _EXT_LIMIT()
+                info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not k32.SetInformationJobObject(h_job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    return
+                _CHILD_JOB_HANDLE = h_job
+
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = wt.BOOL
+            h_proc = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))
+            if h_proc:
+                try:
+                    k32.AssignProcessToJobObject(_CHILD_JOB_HANDLE, h_proc)
+                finally:
+                    k32.CloseHandle(h_proc)
+    except Exception:
+        pass
+
+
+_PS_WORKER_LOOP = (
+    "$ProgressPreference='SilentlyContinue'; "
+    "$private:__agyUtf8=[System.Text.UTF8Encoding]::new($false); "
+    "[Console]::InputEncoding=$private:__agyUtf8; "
+    "[Console]::OutputEncoding=$private:__agyUtf8; "
+    "$OutputEncoding=$private:__agyUtf8; "
+    "$private:__agyIdle=[IO.Path]::GetTempPath(); "
+    "Write-Output '' | Out-Null; "
+    "[Console]::Out.WriteLine('__AGY_READY__'); [Console]::Out.Flush(); "
+    "while ($true) { "
+    "  $private:__agyLine=[Console]::In.ReadLine(); "
+    "  if ($null -eq $private:__agyLine) { break } "
+    "  $private:__agyParts=$private:__agyLine.Split('|', 3); "
+    "  if ($private:__agyParts.Length -lt 3) { continue } "
+    "  $private:__agyTok=$private:__agyParts[0]; "
+    "  $private:__agyCwd=$private:__agyUtf8.GetString([Convert]::FromBase64String($private:__agyParts[1])); "
+    "  $private:__agyCmd=$private:__agyUtf8.GetString([Convert]::FromBase64String($private:__agyParts[2])); "
+    "  $private:__agyRc=0; $global:LASTEXITCODE=0; $Error.Clear(); "
+    "  $ErrorActionPreference='Continue'; $ProgressPreference='SilentlyContinue'; "
+    "  try { "
+    "    if ($private:__agyCwd) { "
+    "      Set-Location -LiteralPath $private:__agyCwd; "
+    "      [Environment]::CurrentDirectory=(Get-Location -PSProvider FileSystem).ProviderPath "
+    "    } "
+    "    $private:__agySb=[scriptblock]::Create($private:__agyCmd); "
+    "    & $private:__agySb | Out-Default; "
+    "    if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $private:__agyRc=[int]$global:LASTEXITCODE } "
+    "    elseif (-not $? -or $Error.Count -gt 0) { $private:__agyRc=1 } "
+    "  } catch { "
+    "    [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); "
+    "    $private:__agyRc = if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } else { 1 } "
+    "  } finally { "
+    "    try { Set-Location -LiteralPath $private:__agyIdle; [Environment]::CurrentDirectory=$private:__agyIdle } catch {} "
+    "  } "
+    "  [Console]::Out.Write([char]10 + '__AGY_O_' + $private:__agyTok + ':' + $private:__agyRc + '__' + [char]10); "
+    "  [Console]::Out.Flush(); "
+    "  [Console]::Error.Write([char]10 + '__AGY_E_' + $private:__agyTok + '__' + [char]10); "
+    "  [Console]::Error.Flush() "
+    "}"
+)
+
+_RAW_CAPTURE_CAP = 2 * 1024 * 1024
+
+
+class _ActivePSReq:
+    __slots__ = (
+        "out_prefix",
+        "err_marker",
+        "out_chunks",
+        "err_chunks",
+        "out_bytes",
+        "err_bytes",
+        "rc",
+        "out_sentinel",
+        "err_sentinel",
+        "out_done",
+        "err_done",
+    )
+
+    def __init__(self, token: str) -> None:
+        tok_b = token.encode("ascii")
+        self.out_prefix = b"__AGY_O_" + tok_b + b":"
+        self.err_marker = b"__AGY_E_" + tok_b + b"__"
+        self.out_chunks: list[bytes] = []
+        self.err_chunks: list[bytes] = []
+        self.out_bytes = 0
+        self.err_bytes = 0
+        self.rc: int | None = None
+        self.out_sentinel = False
+        self.err_sentinel = False
+        self.out_done = threading.Event()
+        self.err_done = threading.Event()
+
+
+class _PSWorker:
+    """Persistent background powershell.exe worker with concurrent stdout/stderr draining."""
+
+    def __init__(self) -> None:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self.proc = subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "Text",
+                "-OutputFormat",
+                "Text",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                _PS_WORKER_LOOP,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=tempfile.gettempdir(),
+            creationflags=creationflags,
+        )
+        bind_pid_to_kill_job(self.proc.pid)
+        self.ready = threading.Event()
+        self.dead = False
+        self._req_lock = threading.Lock()
+        self._active: _ActivePSReq | None = None
+        threading.Thread(target=self._read_stdout, name="ps-worker-out", daemon=True).start()
+        threading.Thread(target=self._read_stderr, name="ps-worker-err", daemon=True).start()
+
+    def _read_stdout(self) -> None:
+        pipe = self.proc.stdout
+        if pipe is None:
+            self.dead = True
+            self.ready.set()
+            return
+        seen_ready = False
+        while True:
+            try:
+                line = pipe.readline()
+            except Exception:
+                line = b""
+            if not line:
+                self.dead = True
+                self.ready.set()
+                with self._req_lock:
+                    req = self._active
+                if req is not None:
+                    req.out_done.set()
+                break
+            stripped = line.rstrip(b"\r\n")
+            if not seen_ready:
+                if stripped == b"__AGY_READY__":
+                    seen_ready = True
+                    self.ready.set()
+                continue
+            with self._req_lock:
+                req = self._active
+            if req is None or req.out_done.is_set():
+                continue
+            if stripped.startswith(req.out_prefix) and stripped.endswith(b"__"):
+                rc_raw = stripped[len(req.out_prefix) : -2]
+                try:
+                    req.rc = int(rc_raw.decode("ascii"))
+                except ValueError:
+                    req.rc = 1
+                req.out_sentinel = True
+                req.out_done.set()
+            else:
+                if req.out_bytes < _RAW_CAPTURE_CAP:
+                    req.out_chunks.append(line)
+                req.out_bytes += len(line)
+
+    def _read_stderr(self) -> None:
+        pipe = self.proc.stderr
+        if pipe is None:
+            return
+        while True:
+            try:
+                line = pipe.readline()
+            except Exception:
+                line = b""
+            if not line:
+                self.dead = True
+                with self._req_lock:
+                    req = self._active
+                if req is not None:
+                    req.err_done.set()
+                break
+            if not self.ready.is_set():
+                continue
+            stripped = line.rstrip(b"\r\n")
+            with self._req_lock:
+                req = self._active
+            if req is None or req.err_done.is_set():
+                continue
+            if stripped == req.err_marker:
+                req.err_sentinel = True
+                req.err_done.set()
+            else:
+                if req.err_bytes < _RAW_CAPTURE_CAP:
+                    req.err_chunks.append(line)
+                req.err_bytes += len(line)
+
+    def is_alive(self) -> bool:
+        return (not self.dead) and (self.proc.poll() is None)
+
+    def kill(self) -> None:
+        self.dead = True
+        self.ready.set()
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        _kill_process_tree(self.proc)
+
+
+_ps_pool_lock = threading.Lock()
+_ps_exec_lock = threading.Lock()
+_ps_worker: _PSWorker | None = None
+_ps_pool_closed = False
+
+
+def _get_or_spawn_ps_worker() -> _PSWorker | None:
+    global _ps_worker
+    if os.name != "nt" or _ps_pool_closed:
+        return None
+    with _ps_pool_lock:
+        if _ps_worker is not None and _ps_worker.is_alive():
+            return _ps_worker
+        try:
+            _ps_worker = _PSWorker()
+        except OSError:
+            _ps_worker = None
+        return _ps_worker
+
+
+def warmup_ps_worker_async() -> None:
+    """Asynchronously pre-warm the persistent PowerShell worker in a background thread."""
+    if os.name != "nt" or _ps_pool_closed:
+        return
+
+    def _bg() -> None:
+        w = _get_or_spawn_ps_worker()
+        if w is not None:
+            w.ready.wait(timeout=10.0)
+
+    threading.Thread(target=_bg, name="ps-worker-warmup", daemon=True).start()
+
+
+def close_ps_worker() -> None:
+    """Terminate the persistent PowerShell worker cleanly on server exit."""
+    global _ps_worker
+    with _ps_pool_lock:
+        w = _ps_worker
+        _ps_worker = None
+    if w is not None:
+        w.kill()
+
+
+atexit.register(close_ps_worker)
+
+
+def _evict_and_respawn_worker(bad_worker: _PSWorker) -> None:
+    global _ps_worker
+    with _ps_pool_lock:
+        if _ps_worker is bad_worker:
+            _ps_worker = None
+    bad_worker.kill()
+    warmup_ps_worker_async()
+
+
+def _run_warm_ps_sync(
+    command: str,
+    resolved_cwd: str | None,
+    timeout_s: int,
+    stop_guard: Any | None,
+    max_bytes: int,
+) -> dict[str, Any] | None:
+    """Execute PowerShell command on the warm worker, or return None to fall back to cold spawn."""
+    if os.name != "nt" or _ps_pool_closed:
+        return None
+    if not _ps_exec_lock.acquire(timeout=0.08):
+        return None
+    try:
+        worker = _get_or_spawn_ps_worker()
+        if worker is None:
+            return None
+        started = time.monotonic()
+        deadline = started + timeout_s
+
+        while not worker.ready.is_set():
+            _check_stop(stop_guard)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _evict_and_respawn_worker(worker)
+                return {
+                    "ok": False,
+                    "engine": "powershell",
+                    "exit_code": None,
+                    "timed_out": True,
+                    "timeout_s": timeout_s,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "truncated": False,
+                    "stdout": "",
+                    "stderr": "",
+                }
+            worker.ready.wait(timeout=min(0.05, rem))
+
+        if not worker.is_alive() or worker.proc.stdin is None:
+            _evict_and_respawn_worker(worker)
+            return None
+
+        eff_cwd = resolved_cwd if resolved_cwd is not None else os.getcwd()
+        token = secrets.token_hex(6)
+        req = _ActivePSReq(token)
+        with worker._req_lock:
+            worker._active = req
+
+        cwd_b64 = base64.b64encode(eff_cwd.encode("utf-8")).decode("ascii")
+        cmd_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        payload = f"{token}|{cwd_b64}|{cmd_b64}\n".encode("ascii")
+
+        # Start timer after worker warmup so pre-warm boot never inflates command duration_ms.
+        cmd_started = time.monotonic()
+        cmd_deadline = cmd_started + timeout_s
+        try:
+            worker.proc.stdin.write(payload)
+            worker.proc.stdin.flush()
+        except OSError:
+            with worker._req_lock:
+                worker._active = None
+            _evict_and_respawn_worker(worker)
+            return None
+
+        timed_out = False
+        while not (req.out_done.is_set() and req.err_done.is_set()):
+            if stop_guard is not None and getattr(stop_guard, "is_stopped", False):
+                with worker._req_lock:
+                    worker._active = None
+                _evict_and_respawn_worker(worker)
+                _check_stop(stop_guard)
+            rem = cmd_deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                _evict_and_respawn_worker(worker)
+                req.out_done.wait(timeout=0.3)
+                req.err_done.wait(timeout=0.3)
+                break
+            if not req.out_done.is_set():
+                req.out_done.wait(timeout=min(0.04, rem))
+            else:
+                req.err_done.wait(timeout=min(0.04, rem))
+
+        with worker._req_lock:
+            worker._active = None
+
+        duration_ms = int((time.monotonic() - cmd_started) * 1000)
+        out_raw = b"".join(req.out_chunks)
+        if req.out_sentinel and out_raw.endswith(b"\n"):
+            out_raw = out_raw[:-1]
+        err_raw = b"".join(req.err_chunks)
+        if req.err_sentinel and err_raw.endswith(b"\n"):
+            err_raw = err_raw[:-1]
+
+        if timed_out:
+            exit_code: int | None = None
+        elif req.rc is not None:
+            exit_code = req.rc
+        else:
+            # Command explicitly exited powershell.exe (e.g. `exit 3`)
+            try:
+                exit_code = worker.proc.wait(timeout=1.0)
+            except Exception:
+                exit_code = worker.proc.poll()
+            _evict_and_respawn_worker(worker)
+
+        stdout_text = _clean_shell_output(out_raw.decode("utf-8", errors="replace"))
+        stderr_text = _clean_shell_output(err_raw.decode("utf-8", errors="replace"))
+        stdout_text, stderr_text, truncated = truncate_output(
+            stdout_text, stderr_text, max_bytes
+        )
+        return {
+            "ok": (not timed_out) and (exit_code == 0),
+            "engine": "powershell",
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "timeout_s": timeout_s,
+            "duration_ms": duration_ms,
+            "truncated": truncated,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+        }
+    finally:
+        _ps_exec_lock.release()
+
+
 def _run_shell_sync(
     engine: Literal["powershell", "cmd"],
     command: str,
@@ -266,6 +730,10 @@ def _run_shell_sync(
         raise ToolError(f"Unsupported shell engine: {engine!r} (expected 'powershell' or 'cmd')")
     validate_command(command)
     resolved_cwd = _resolve_cwd(cwd, allowed_roots)
+    if engine == "powershell":
+        warm_res = _run_warm_ps_sync(command, resolved_cwd, timeout_s, stop_guard, max_bytes)
+        if warm_res is not None:
+            return warm_res
     argv = _build_argv(engine, command)
 
     popen_kwargs: dict[str, Any] = {
@@ -327,6 +795,7 @@ def register_shell_tools(
     """Register the controlled ``shell_run`` tool on the given MCPServer."""
     eff_default = clamp_timeout(default_timeout_s, DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)
     eff_max = clamp_timeout(max_timeout_s, MAX_TIMEOUT_S, MAX_TIMEOUT_S)
+    warmup_ps_worker_async()
 
     @mcp.tool()
     async def shell_run(

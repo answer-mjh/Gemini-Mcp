@@ -93,6 +93,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shell_default_timeout_s": shell_tools.DEFAULT_TIMEOUT_S,
     "shell_max_timeout_s": shell_tools.MAX_TIMEOUT_S,
     "log_max_bytes": MAX_LOG_BYTES_CAP,
+    "allow_sse_get": False,
 }
 
 logger = logging.getLogger("agy_computeruse.remote")
@@ -271,6 +272,11 @@ def load_remote_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any
         cfg["shell_max_timeout_s"] = int(raw["shell_max_timeout_s"])
     if raw.get("log_max_bytes") is not None:
         cfg["log_max_bytes"] = int(raw["log_max_bytes"])
+    if raw.get("allow_sse_get") is not None:
+        cfg["allow_sse_get"] = bool(raw["allow_sse_get"])
+    env_sse = os.environ.get("REMOTE_MCP_ALLOW_SSE_GET")
+    if env_sse is not None and env_sse.strip():
+        cfg["allow_sse_get"] = env_sse.strip().lower() in {"1", "true", "yes", "on"}
     return cfg
 
 
@@ -769,6 +775,7 @@ def build_app(
     shell_default_timeout_s: int = shell_tools.DEFAULT_TIMEOUT_S,
     shell_max_timeout_s: int = shell_tools.MAX_TIMEOUT_S,
     state_path: Path = STATE_PATH,
+    allow_sse_get: bool = False,
 ):
     global _EXTRA_TOOLS_REGISTERED
     if desktop_server is None or TransportSecuritySettings is None:
@@ -869,6 +876,30 @@ def build_app(
                 status_code=401,
                 headers={
                     "WWW-Authenticate": oauth.www_authenticate(canonical_path),
+                    "Cache-Control": "no-store",
+                },
+            )(scope, receive, send)
+            return
+        if method == "GET" and not allow_sse_get:
+            body_405 = (
+                b'{"jsonrpc":"2.0","id":"server-error","error":'
+                b'{"code":-32600,"message":"Method Not Allowed"}}'
+            )
+            logger.info(
+                "MCP GET %s -> 405 (auth=ok stateless_no_sse sid_in=%s pv=%s host=%s origin=%s ua=%s)",
+                path,
+                sid_in,
+                pv_hdr,
+                host_hdr,
+                origin_hdr,
+                ua_hdr,
+            )
+            await Response(
+                content=body_405,
+                status_code=405,
+                media_type="application/json",
+                headers={
+                    "Allow": "POST, DELETE",
                     "Cache-Control": "no-store",
                 },
             )(scope, receive, send)
@@ -1006,84 +1037,9 @@ def load_gateway(gw_dir: Path) -> dict[str, Any]:
     return cfg
 
 
-_CHILD_JOB_HANDLE: Any = None
-
-
 def _bind_child_to_kill_job(pid: int) -> None:
-    """Bind child process (ssh.exe) to a Win32 Job Object with KILL_ON_JOB_CLOSE so orphans never linger."""
-    global _CHILD_JOB_HANDLE
-    if os.name != "nt" or pid <= 0:
-        return
-    try:
-        from ctypes import wintypes as wt
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        if _CHILD_JOB_HANDLE is None:
-            class _BASIC_LIMIT(ctypes.Structure):
-                _fields_ = [
-                    ("PerProcessUserTimeLimit", ctypes.c_int64),
-                    ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", wt.DWORD),
-                    ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t),
-                    ("ActiveProcessLimit", wt.DWORD),
-                    ("Affinity", ctypes.c_size_t),
-                    ("PriorityClass", wt.DWORD),
-                    ("SchedulingClass", wt.DWORD),
-                ]
-
-            class _IO_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("ReadOperationCount", ctypes.c_uint64),
-                    ("WriteOperationCount", ctypes.c_uint64),
-                    ("OtherOperationCount", ctypes.c_uint64),
-                    ("ReadTransferCount", ctypes.c_uint64),
-                    ("WriteTransferCount", ctypes.c_uint64),
-                    ("OtherTransferCount", ctypes.c_uint64),
-                ]
-
-            class _EXT_LIMIT(ctypes.Structure):
-                _fields_ = [
-                    ("BasicLimitInformation", _BASIC_LIMIT),
-                    ("IoInfo", _IO_COUNTERS),
-                    ("ProcessMemoryLimit", ctypes.c_size_t),
-                    ("JobMemoryLimit", ctypes.c_size_t),
-                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                    ("PeakJobMemoryUsed", ctypes.c_size_t),
-                ]
-
-            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
-            k32.CreateJobObjectW.restype = ctypes.c_void_p
-            k32.SetInformationJobObject.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                wt.DWORD,
-            ]
-            k32.SetInformationJobObject.restype = wt.BOOL
-            h_job = k32.CreateJobObjectW(None, None)
-            if not h_job:
-                return
-            info = _EXT_LIMIT()
-            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not k32.SetInformationJobObject(h_job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-                return
-            _CHILD_JOB_HANDLE = h_job
-
-        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-        k32.OpenProcess.restype = ctypes.c_void_p
-        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        k32.AssignProcessToJobObject.restype = wt.BOOL
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        k32.CloseHandle.restype = wt.BOOL
-        h_proc = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))
-        if h_proc:
-            try:
-                k32.AssignProcessToJobObject(_CHILD_JOB_HANDLE, h_proc)
-            finally:
-                k32.CloseHandle(h_proc)
-    except Exception:
-        pass
+    """Bind child process (ssh.exe) to the shared Win32 KILL_ON_JOB_CLOSE Job Object."""
+    shell_tools.bind_pid_to_kill_job(pid)
 
 
 def start_ssh_tunnel(
@@ -1204,6 +1160,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--pin", type=str, default=os.environ.get("REMOTE_MCP_PIN"))
     ap.add_argument("--no-tunnel", action="store_true")
     ap.add_argument("--no-mutex", action="store_true", help="Disable Windows single-instance mutex")
+    ap.add_argument(
+        "--allow-sse-get",
+        action="store_true",
+        default=None,
+        help="Grayscale rollback: allow standalone GET /mcp SSE stream instead of returning 405",
+    )
     return ap.parse_args(argv)
 
 
@@ -1257,6 +1219,7 @@ def main(argv: list[str] | None = None) -> None:
                 daemon=True,
             ).start()
 
+        allow_sse_get = bool(args.allow_sse_get) if args.allow_sse_get is not None else bool(cfg.get("allow_sse_get", False))
         app, oauth = build_app(
             origin=origin,
             bind_host="127.0.0.1",
@@ -1266,6 +1229,7 @@ def main(argv: list[str] | None = None) -> None:
             allowed_roots=allowed_roots,
             shell_default_timeout_s=shell_default_timeout,
             shell_max_timeout_s=shell_max_timeout,
+            allow_sse_get=allow_sse_get,
         )
 
         logger.info(
@@ -1305,6 +1269,7 @@ def main(argv: list[str] | None = None) -> None:
         uvicorn.run(app, **run_kwargs)
     finally:
         stop_ev.set()
+        shell_tools.close_ps_worker()
         if stop_guard_started and desktop_server is not None:
             try:
                 desktop_server.overlay.close()

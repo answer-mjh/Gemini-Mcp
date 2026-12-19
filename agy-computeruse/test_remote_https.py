@@ -185,6 +185,25 @@ def _start_server(
     return proc
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    import ctypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    SYNCHRONIZE = 0x00100000
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return False
+    try:
+        # WAIT_OBJECT_0 (0) means process has already exited; WAIT_TIMEOUT (258) means still alive.
+        res = k32.WaitForSingleObject(h, 0)
+        return res == 258
+    finally:
+        k32.CloseHandle(h)
+
+
 def _stop_server(proc: subprocess.Popen[str] | None, port: int | None = None) -> None:
     if proc is None:
         return
@@ -347,6 +366,31 @@ def main() -> None:
 
             # 6. Authenticated Streamable HTTP MCP initialize + tools/list (26 tools) + slim schema checks
             mcp_headers = _mcp_init(base, host, access_token)
+
+            # 6b. Stateless GET /mcp -> 405 Method Not Allowed (fast reject, no 300s zombie SSE hang) + grayscale config helper
+            t_get = time.perf_counter()
+            st_get, hdrs_get, body_get = _http(
+                f"{base}/mcp",
+                method="GET",
+                headers={
+                    "Host": host,
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "text/event-stream",
+                },
+            )
+            get_ms = (time.perf_counter() - t_get) * 1000.0
+            allow_hdr = hdrs_get.get("allow") or hdrs_get.get("Allow") or ""
+            assert st_get == 405 and "POST" in allow_hdr and get_ms < 1000.0, (
+                f"expected fast 405 on authenticated GET /mcp, got st={st_get} allow={allow_hdr!r} ({get_ms:.1f}ms) body={body_get!r}"
+            )
+            import remote_https as rh_mod
+
+            assert rh_mod.DEFAULT_CONFIG.get("allow_sse_get") is False
+            gray_cfg_file = allowed_dir / "gray_cfg.json"
+            gray_cfg_file.write_text('{"allow_sse_get": true}', encoding="utf-8")
+            assert rh_mod.load_remote_config(gray_cfg_file)["allow_sse_get"] is True
+            gray_cfg_file.unlink()
+            print(f"[PASS] Stateless GET /mcp -> 405 ({get_ms:.1f}ms) & allow_sse_get grayscale config")
             list_req = json.dumps(
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
             ).encode("utf-8")
@@ -586,7 +630,7 @@ def main() -> None:
             ), f"read_files_batch failed: {txt!r}"
             print("[PASS] Remote MCP search_files & read_files_batch")
 
-            # 8. shell_run normal, timeout, head+tail truncation, dangerous command block, emergency_stop & resume_control
+            # 8. shell_run normal, warm PS pool reuse & latency, cwd unlock, non-zero exit/stderr, timeout recovery, blocklist, emergency_stop & resume
             err, txt = _call_tool(
                 base,
                 mcp_headers,
@@ -601,6 +645,76 @@ def main() -> None:
             )
             assert not err, f"shell_run powershell failed: {txt}"
             assert txt.startswith("OK rc=0 ") and "shell-ps-ok" in txt, f"unexpected ps_res: {txt!r}"
+
+            # Warm PowerShell worker reuse: same $PID across calls, <150ms roundtrip, UTF-8 intact, and cwd unlocked after return
+            ephemeral_cwd = allowed_dir / "ps_cwd_unlock_test"
+            ephemeral_cwd.mkdir(parents=True, exist_ok=True)
+            err, warm1 = _call_tool(
+                base,
+                mcp_headers,
+                201,
+                "shell_run",
+                {
+                    "engine": "powershell",
+                    "command": 'Write-Output "$PID|$((Get-Location).Path)|热态中文"',
+                    "cwd": str(ephemeral_cwd),
+                    "timeout_s": 10,
+                },
+            )
+            assert not err and warm1.startswith("OK rc=0 ") and "热态中文" in warm1, f"warm1 failed: {warm1!r}"
+            warm1_payload = warm1.splitlines()[1].strip()
+            warm_pid_1 = int(warm1_payload.split("|", 1)[0])
+            assert str(ephemeral_cwd).lower() in warm1_payload.lower(), f"cwd not applied in warm worker: {warm1_payload!r}"
+
+            t_warm = time.perf_counter()
+            err, warm2 = _call_tool(
+                base,
+                mcp_headers,
+                202,
+                "shell_run",
+                {
+                    "engine": "powershell",
+                    "command": 'Write-Output "$PID|warm-fast"',
+                    "cwd": str(ephemeral_cwd),
+                    "timeout_s": 10,
+                },
+            )
+            warm_http_ms = (time.perf_counter() - t_warm) * 1000.0
+            assert not err and warm2.startswith("OK rc=0 "), f"warm2 failed: {warm2!r}"
+            warm_pid_2 = int(warm2.splitlines()[1].strip().split("|", 1)[0])
+            assert warm_pid_1 == warm_pid_2, f"expected persistent PS worker PID reuse, got {warm_pid_1} vs {warm_pid_2}"
+            assert warm_http_ms < 250.0, f"expected warm PS HTTP roundtrip <250ms, got {warm_http_ms:.1f}ms ({warm2!r})"
+
+            # Verify warm PS worker released OS directory handle on ephemeral_cwd
+            err, del_cwd_txt = _call_tool(
+                base,
+                mcp_headers,
+                203,
+                "delete_path",
+                {"path": str(ephemeral_cwd), "confirm": True, "recursive": True},
+            )
+            assert not err and not ephemeral_cwd.exists(), f"warm PS worker locked cwd directory: {del_cwd_txt!r}"
+
+            # Verify non-zero native exit code + stderr capture in warm worker
+            err, nz_txt = _call_tool(
+                base,
+                mcp_headers,
+                204,
+                "shell_run",
+                {
+                    "engine": "powershell",
+                    "command": 'cmd /c "echo native-out & echo native-err 1>&2 & exit /b 5"',
+                    "cwd": str(allowed_dir),
+                    "timeout_s": 10,
+                },
+            )
+            assert (
+                not err
+                and nz_txt.startswith("ERR rc=5 ")
+                and "native-out" in nz_txt
+                and "---STDERR---" in nz_txt
+                and "native-err" in nz_txt
+            ), f"unexpected warm PS native error handling: {nz_txt!r}"
 
             err, txt = _call_tool(
                 base,
@@ -671,6 +785,39 @@ def main() -> None:
             assert not err, f"shell_run timeout call errored unexpectedly: {txt}"
             assert txt.startswith("TIMEOUT rc=None "), f"expected TIMEOUT output: {txt!r}"
 
+            # Post-timeout recovery: warm worker pool must cleanly execute subsequent PowerShell commands
+            err, rec_txt = _call_tool(
+                base,
+                mcp_headers,
+                221,
+                "shell_run",
+                {
+                    "engine": "powershell",
+                    "command": "Write-Output 'post-timeout-recovered'; exit 3",
+                    "cwd": str(allowed_dir),
+                    "timeout_s": 10,
+                },
+            )
+            assert not err and rec_txt.startswith("ERR rc=3 ") and "post-timeout-recovered" in rec_txt, (
+                f"expected exit 3 capture after timeout recovery, got: {rec_txt!r}"
+            )
+            err, rec2_txt = _call_tool(
+                base,
+                mcp_headers,
+                222,
+                "shell_run",
+                {
+                    "engine": "powershell",
+                    "command": 'Write-Output "$PID|post-exit-recovered"',
+                    "cwd": str(allowed_dir),
+                    "timeout_s": 10,
+                },
+            )
+            assert not err and rec2_txt.startswith("OK rc=0 ") and "post-exit-recovered" in rec2_txt, (
+                f"expected post-exit recovery, got: {rec2_txt!r}"
+            )
+            active_warm_pid = int(rec2_txt.splitlines()[1].strip().split("|", 1)[0])
+
             # Dangerous commands blocked
             for bad_cmd in ("format C:", "shutdown /s /t 0", "diskpart", "Clear-Disk -Number 0"):
                 err, txt = _call_tool(
@@ -739,9 +886,15 @@ def main() -> None:
             health_obj = json.loads(body)
             assert st == 200 and health_obj.get("mcp") == f"{origin}/mcp" and "mcp_fs" not in health_obj
 
-            # 10. OAuth Refresh Token persistence across server process restarts
+            # 10. OAuth Refresh Token persistence across server process restarts + zero orphan PS worker after stop
             _stop_server(proc, port=port)
             proc = None
+            deadline_orphan = time.time() + 3.0
+            while time.time() < deadline_orphan and _pid_alive(active_warm_pid):
+                time.sleep(0.05)
+            assert not _pid_alive(active_warm_pid), (
+                f"orphan warm powershell.exe PID={active_warm_pid} survived server stop!"
+            )
             proc = _start_server(port, origin, pin, allowed_dir, dummy_cfg)
 
             ref_form2 = urlencode(
@@ -764,7 +917,7 @@ def main() -> None:
             assert not err and "agy-computeruse" in txt
             print("[PASS] OAuth refresh_token persistence across server restart")
 
-            print("ALL 11 REMOTE HTTPS E2E CHECKS PASSED")
+            print("ALL 12 REMOTE HTTPS E2E CHECKS PASSED")
         finally:
             _stop_server(proc)
             if state_bak is not None:
